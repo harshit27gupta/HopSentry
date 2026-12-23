@@ -186,3 +186,16 @@ for (const [name, host, html] of honestSites) {
     if (name === "normal checkout") assert.equal(result.state, "UNKNOWN");
   });
 }
+
+const unverifiedBrandForms = [
+  ["secondary heading", "<h2>PayPal account login</h2>"],
+  ["login prompt", "<p>Log in to your PayPal account</p>"],
+  ["logo alt text", '<img alt="PayPal logo">'],
+  ["OAuth phrase as primary heading", "<h1>Continue with PayPal</h1>"],
+] as const;
+for (const [name, html] of unverifiedBrandForms) {
+  test("Brand-form regression: " + name + " is not verified SAFE", async () => {
+    const result = await scan(neutral + html + '<input type="password">');
+    assert.notEqual(result.state, "SAFE", JSON.stringify(result));
+  });
+}
