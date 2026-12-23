@@ -402,3 +402,222 @@ test("durable scan proceeds without Redis and an erased stream is not a lost sca
     broken.disconnect();
   }
 });
+
+test("C1: a guessed go URL cannot bypass a pending or suspicious warning", async () => {
+  const ctx = createApp(deps());
+  const { agent, link } = await newLink(ctx, "warning-gate");
+  for (const state of ["PENDING", "UNKNOWN", "SUSPICIOUS"]) {
+    await db.query(
+      "UPDATE links SET state=$1,revision=revision+1 WHERE id=$2",
+      [state, link.id],
+    );
+    await agent
+      .get("/go/warning-gate?v=1")
+      .expect(302)
+      .expect("Location", "/p/warning-gate");
+  }
+});
+
+test("C1: continuation requires a same-origin POST token for the current verdict", async (t) => {
+  const ctx = createApp(deps());
+  const { agent, link } = await newLink(ctx, "revision-gate");
+  const preview = () => agent.get("/api/preview/revision-gate").expect(200);
+  const go = (token: string, site = "same-origin") =>
+    agent
+      .post("/go/revision-gate")
+      .set({ Origin: origin, "Sec-Fetch-Site": site })
+      .type("form")
+      .send({ token });
+  const pending = (await preview()).body.continue_token;
+  assert.equal(typeof pending, "string");
+  await go("").expect(302).expect("Location", "/p/revision-gate");
+  await go(pending, "cross-site")
+    .expect(302)
+    .expect("Location", "/p/revision-gate");
+  await db.query(
+    "UPDATE links SET state='SUSPICIOUS',revision=revision+1 WHERE id=$1",
+    [link.id],
+  );
+  await go(pending).expect(302).expect("Location", "/p/revision-gate");
+  const latest = (await preview()).body.continue_token;
+  await go(latest + "x")
+    .expect(302)
+    .expect("Location", "/p/revision-gate");
+  const future = Date.now() + 10 * 60 * 1000;
+  const clock = t.mock.method(Date, "now", () => future);
+  try {
+    await go(latest).expect(302).expect("Location", "/p/revision-gate");
+  } finally {
+    clock.mock.restore();
+  }
+  await go((await preview()).body.continue_token)
+    .expect(302)
+    .expect("Location", "https://example.com/");
+  await db.query(
+    "UPDATE links SET state='BLOCKED',revision=revision+1 WHERE id=$1",
+    [link.id],
+  );
+  assert.equal((await preview()).body.continue_token, null);
+  await go(latest).expect(403);
+});
+
+test("H2: explicitly trusted proxy addresses permit independent visitors, not spoofed direct clients", async () => {
+  const proxyDeps = { ...deps(), trustedProxyCidrs: ["loopback"] };
+  const proxied = supertest(createApp(proxyDeps).app);
+  for (let i = 1; i <= 14; i++) {
+    await proxied
+      .post("/api/login")
+      .set(headers())
+      .set("X-Forwarded-For", "198.51.100." + i)
+      .send({
+        email: "visitor" + i + "@example.com",
+        password: "wrong-password",
+      })
+      .expect(401);
+  }
+  await redis.flushdb();
+  const direct = supertest(createApp(deps()).app);
+  for (let i = 1; i <= 10; i++)
+    await direct
+      .post("/api/login")
+      .set(headers())
+      .set("X-Forwarded-For", "198.51.100." + i)
+      .send({
+        email: "direct" + i + "@example.com",
+        password: "wrong-password",
+      })
+      .expect(401);
+  await direct
+    .post("/api/login")
+    .set(headers())
+    .set("X-Forwarded-For", "198.51.100.11")
+    .send({ email: "direct11@example.com", password: "wrong-password" })
+    .expect(429);
+});
+
+test("H2: distributed login attempts and link creation cannot evade account/user limits", async () => {
+  const proxyDeps = { ...deps(), trustedProxyCidrs: ["loopback"] };
+  const ctx = createApp(proxyDeps);
+  const u = await signup(ctx.app);
+  for (let i = 1; i <= 10; i++)
+    await u.agent
+      .post("/api/login")
+      .set(headers())
+      .set("X-Forwarded-For", "198.51.100." + i)
+      .send({ email: u.email, password: "wrong-password" })
+      .expect(401);
+  await u.agent
+    .post("/api/login")
+    .set(headers())
+    .set("X-Forwarded-For", "198.51.100.11")
+    .send({ email: u.email, password: "wrong-password" })
+    .expect(429);
+  for (let i = 1; i <= 40; i++)
+    await u.agent
+      .post("/api/links")
+      .set(headers(u.csrf))
+      .set("X-Forwarded-For", "198.51.100." + i)
+      .send({ destination: "https://example.com/" })
+      .expect(201);
+  await u.agent
+    .post("/api/links")
+    .set(headers(u.csrf))
+    .set("X-Forwarded-For", "198.51.100.41")
+    .send({ destination: "https://example.com/" })
+    .expect(429);
+});
+
+test("H3: edits are rate limited and superseded scan jobs are removed atomically", async () => {
+  const ctx = createApp(deps());
+  const u = await newLink(ctx);
+  for (let i = 0; i < 20; i++)
+    await u.agent
+      .patch("/api/links/" + u.link.id)
+      .set(headers(u.csrf))
+      .send({ destination: "https://example.com/" + i })
+      .expect(200);
+  await u.agent
+    .patch("/api/links/" + u.link.id)
+    .set(headers(u.csrf))
+    .send({ destination: "https://example.com/21" })
+    .expect(429);
+  const jobs = (
+    await db.query("SELECT version FROM scan_jobs WHERE link_id=$1", [
+      u.link.id,
+    ])
+  ).rows;
+  assert.deepEqual(jobs, [{ version: 21 }]);
+});
+
+test("H3: user cannot exceed the 100-link quota even using the store concurrently", async () => {
+  const ctx = createApp(deps());
+  const u = await newLink(ctx);
+  await db.query(
+    "INSERT INTO links(id,owner_id,code,destination) SELECT gen_random_uuid(),$1,'quota-'||i,'https://example.com/' FROM generate_series(1,98) i",
+    [u.link.owner_id],
+  );
+  const results = await Promise.allSettled(
+    Array.from({ length: 8 }, (_, i) =>
+      ctx.store.create(u.link.owner_id, "https://example.com/", "capped-" + i),
+    ),
+  );
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal(
+    Number(
+      (
+        await db.query("SELECT count(*) FROM links WHERE owner_id=$1", [
+          u.link.owner_id,
+        ])
+      ).rows[0].count,
+    ),
+    100,
+  );
+});
+
+test("H5: click flood is bounded, while all visitor redirects succeed", async () => {
+  const ctx = createApp(deps());
+  const u = await newLink(ctx, "click-cap");
+  await db.query(
+    "UPDATE links SET state='SAFE',revision=revision+1 WHERE id=$1",
+    [u.link.id],
+  );
+  for (let i = 0; i < 80; i++)
+    await u.agent
+      .get("/click-cap")
+      .expect(302)
+      .expect("Location", "https://example.com/");
+  assert.ok(
+    (await redis.xlen(streams.clicks)) <= 60,
+    "visitor click counting limit not enforced",
+  );
+});
+
+test("H5: stream storage is bounded and worker persists more than one 20-message batch", async () => {
+  const { recordClick } = await import("../src/queue.js");
+  const ctx = createApp(deps());
+  const u = await newLink(ctx);
+  const worker = new QueueWorker(db, redis, new Scanner(fetcher, fake));
+  await worker.init();
+  const events = Array.from({ length: 1100 }, () => ({
+    id: randomUUID(),
+    linkId: u.link.id,
+    time: new Date().toISOString(),
+    device: "mobile",
+    referrer: "example.com",
+  }));
+  // Sequential publication avoids testing a mocked store or exceeding client buffer limits.
+  for (const event of events) await recordClick(db, redis, event);
+  assert.ok(
+    (await redis.xlen(streams.clicks)) <= 1000,
+    "click backlog exceeded its declared cap",
+  );
+  await worker.consume(streams.clicks);
+  const count = Number(
+    (
+      await db.query("SELECT count(*) FROM clicks WHERE link_id=$1", [
+        u.link.id,
+      ])
+    ).rows[0].count,
+  );
+  assert.ok(count > 20, "worker did not drain more than one old batch");
+});
