@@ -423,7 +423,7 @@ export class Scanner {
     const pageText = withoutOAuth(facts.text);
     // A fixed number of passes over bounded parser output. Do not repeatedly
     // normalize tens of thousands of hints for each brand on the main thread.
-    const primaryText = withoutOAuth(facts.primaryText.join("\u0000"));
+    const primaryText = normalizedText(facts.primaryText.join("\u0000"));
     const identityHints = sensitive
       ? new Set(
           [...new Set(facts.identityHints)].map((value) =>
@@ -451,6 +451,7 @@ export class Scanner {
         "Page requests several types of sensitive credentials or payment details in a risky context.",
       );
 
+    let unverifiedBrandForm = false;
     for (const [brand, official] of Object.entries(brands)) {
       if (official.includes(domain)) continue;
       const primaryIdentity = mentionsBrand(primaryText, brand);
@@ -483,8 +484,10 @@ export class Scanner {
             brand +
             ".",
         );
-      else if (mentioned)
+      else if (mentioned) {
+        if (sensitive) unverifiedBrandForm = true;
         informational("Brand mentioned on an unrelated domain: " + brand + ".");
+      }
     }
     for (const reason of facts.opaque) informational(reason);
     if (hasUnverifiedPayment)
@@ -562,7 +565,7 @@ export class Scanner {
           ? "BLOCKED"
           : score >= 50
             ? "SUSPICIOUS"
-            : facts.opaque.length || hasUnverifiedPayment
+            : facts.opaque.length || hasUnverifiedPayment || unverifiedBrandForm
               ? "UNKNOWN"
               : "SAFE",
       score,
