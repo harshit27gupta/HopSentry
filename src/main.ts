@@ -17,12 +17,12 @@ const ai =
   process.env.GEMINI_API_KEY && !demo
     ? new GeminiAI(
         process.env.GEMINI_API_KEY,
-        process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
+        process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
       )
     : new FakeAI();
 const origin = process.env.PUBLIC_ORIGIN ?? "http://localhost:8080";
 const key = process.env.RATE_LIMIT_KEY;
-if (!key || key.length < 32)
+if (!key || key.length < 32 || key.startsWith("replace-with-"))
   throw new Error("Set RATE_LIMIT_KEY to at least 32 random characters");
 const { app } = createApp({
   db,

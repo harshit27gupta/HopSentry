@@ -62,9 +62,10 @@ export class GeminiAI implements AI {
   constructor(
     private readonly key: string,
     private readonly model: string,
+    private readonly request: typeof fetch = fetch,
   ) {}
   private async generate(system: string, input: unknown) {
-    const response = await fetch(
+    const response = await this.request(
       "https://generativelanguage.googleapis.com/v1beta/models/" +
         encodeURIComponent(this.model) +
         ":generateContent",
@@ -88,9 +89,20 @@ export class GeminiAI implements AI {
     );
     if (!response.ok) throw new Error("AI unavailable");
     const result = (await response.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      candidates?: {
+        finishReason?: string;
+        content?: { parts?: { text?: string; thought?: boolean }[] };
+      }[];
     };
-    return JSON.parse(result.candidates?.[0]?.content?.parts?.[0]?.text ?? "");
+    const candidate = result.candidates?.[0];
+    if (candidate?.finishReason !== "STOP")
+      throw new Error("AI response incomplete");
+    const output =
+      candidate.content?.parts
+        ?.filter((part) => !part.thought)
+        .map((part) => part.text ?? "")
+        .join("") ?? "";
+    return JSON.parse(output);
   }
   analyze(input: Parameters<AI["analyze"]>[0]) {
     return this.generate(
