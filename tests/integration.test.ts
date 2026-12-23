@@ -629,3 +629,100 @@ test("H5: stream storage is bounded and worker persists more than one 20-message
   );
   assert.ok(count > 20, "worker did not drain more than one old batch");
 });
+
+test("R1: an authenticated continuation API response returns the authorized destination as JSON", async () => {
+  const ctx = createApp(deps());
+  const { agent } = await newLink(ctx, "jsoncontinue");
+  const preview = await agent.get("/api/preview/jsoncontinue").expect(200);
+  const token = preview.body.continue_token;
+  const go = (value: string, site = "same-origin") =>
+    agent
+      .post("/go/jsoncontinue")
+      .set({
+        Origin: origin,
+        "Sec-Fetch-Site": site,
+        Accept: "application/json",
+      })
+      .send({ token: value });
+  await go(token)
+    .expect(200)
+    .expect("Cache-Control", "no-store")
+    .expect({ destination: "https://example.com/" });
+  const denied = await go(token + "invalid");
+  assert.ok(denied.status >= 400);
+  const cross = await go(token, "cross-site");
+  assert.ok(cross.status >= 400);
+});
+
+test("R2: a remote attacker cannot lock a victim out after ten failed guesses", async () => {
+  const proxyDeps = { ...deps(), trustedProxyCidrs: ["loopback"] };
+  const ctx = createApp(proxyDeps);
+  const u = await signup(ctx.app);
+  for (let i = 0; i < 10; i++) {
+    await u.agent
+      .post("/api/login")
+      .set(headers())
+      .set("X-Forwarded-For", "198.51.100.60")
+      .send({ email: u.email, password: "bad-password-123" })
+      .expect(401);
+  }
+  await u.agent
+    .post("/api/login")
+    .set(headers())
+    .set("X-Forwarded-For", "198.51.100.60")
+    .send({ email: u.email, password: "bad-password-123" })
+    .expect(429);
+  await u.agent
+    .post("/api/login")
+    .set(headers())
+    .set("X-Forwarded-For", "198.51.100.61")
+    .send({ email: u.email, password: "strong-password-123" })
+    .expect(200);
+});
+
+test("R2: successful logins do not consume the failed-login allowance", async () => {
+  const ctx = createApp(deps());
+  const u = await signup(ctx.app);
+  for (let i = 0; i < 12; i++)
+    await u.agent
+      .post("/api/login")
+      .set(headers())
+      .send({ email: u.email, password: "strong-password-123" })
+      .expect(200);
+  for (let i = 0; i < 10; i++)
+    await u.agent
+      .post("/api/login")
+      .set(headers())
+      .send({ email: u.email, password: "bad-password-123" })
+      .expect(401);
+  await u.agent
+    .post("/api/login")
+    .set(headers())
+    .send({ email: u.email, password: "bad-password-123" })
+    .expect(429);
+});
+
+test("R2: distributed failure budget is independent of IP and preserves legitimate login", async () => {
+  const proxyDeps = { ...deps(), trustedProxyCidrs: ["loopback"] };
+  const ctx = createApp(proxyDeps);
+  const u = await signup(ctx.app);
+  for (let i = 1; i <= 50; i++)
+    await u.agent
+      .post("/api/login")
+      .set(headers())
+      .set("X-Forwarded-For", "198.51.100." + i)
+      .send({ email: u.email, password: "bad-password-123" })
+      .expect(401);
+  await u.agent
+    .post("/api/login")
+    .set(headers())
+    .set("X-Forwarded-For", "198.51.100.51")
+    .send({ email: u.email, password: "bad-password-123" })
+    .expect(429);
+  await u.agent
+    .post("/api/login")
+    .set(headers())
+    .set("X-Forwarded-For", "198.51.100.52")
+    .send({ email: u.email, password: "strong-password-123" })
+    .expect(200);
+});
