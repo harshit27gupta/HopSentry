@@ -4,7 +4,12 @@ import { isIP } from "node:net";
 import { domainToUnicode } from "node:url";
 import type { PageFacts } from "./parser-worker.js";
 import { z } from "zod";
-import { SafeFetcher, UnsafeUrl, type PageFetcher } from "./fetcher.js";
+import {
+  DemoFetcher,
+  SafeFetcher,
+  UnsafeUrl,
+  type PageFetcher,
+} from "./fetcher.js";
 import { bounded } from "./config.js";
 
 export type State = "SAFE" | "PENDING" | "UNKNOWN" | "SUSPICIOUS" | "BLOCKED";
@@ -26,6 +31,9 @@ const brands: Record<string, readonly string[]> = {
     "google.de",
     "google.ca",
     "google.com.au",
+    "google.fr",
+    "google.co.jp",
+    "googleblog.com",
   ],
   microsoft: ["microsoft.com", "microsoftonline.com", "live.com", "office.com"],
   apple: ["apple.com", "icloud.com"],
@@ -36,10 +44,43 @@ const brands: Record<string, readonly string[]> = {
     "amazon.de",
     "amazon.ca",
     "amazon.com.au",
+    "amazon.fr",
   ],
   netflix: ["netflix.com"],
-  sbi: ["sbi.co.in", "onlinesbi.sbi", "sbi.bank.in"],
+  sbi: ["sbi.co.in", "onlinesbi.sbi", "sbi.bank.in", "sbicard.com"],
 };
+const brandAliases: Record<string, readonly string[]> = {
+  sbi: ["sbi", "state bank of india"],
+};
+const aliasesFor = (brand: string) => brandAliases[brand] ?? [brand];
+const brandPattern = (brand: string) => aliasesFor(brand).join("|");
+const oauthPattern = new RegExp(
+  "\\b(?:sign[ -]?in|log[ -]?in|continue)\\s+with\\s+(?:" +
+    Object.keys(brands).map(brandPattern).join("|") +
+    ")\\b",
+  "g",
+);
+function withoutOAuth(text: string): string {
+  return normalizedText(text).replace(oauthPattern, " ");
+}
+const brandMatchers = new Map(
+  Object.keys(brands).map((brand) => [
+    brand,
+    new RegExp("\\b(?:" + brandPattern(brand) + ")\\b"),
+  ]),
+);
+const mentionsBrand = (text: string, brand: string) =>
+  brandMatchers.get(brand)!.test(text);
+const brandedFieldLabels = [
+  "username",
+  "email",
+  "password",
+  "account",
+  "login",
+  "sign in",
+  "log in",
+  "verification",
+];
 const aiSchema = z
   .object({
     riskScore: z.number().int().min(0).max(100),
@@ -206,12 +247,16 @@ const confusables: Record<string, string> = {
   κ: "k",
   ν: "v",
 };
-function normalizedLabel(label: string) {
-  return domainToUnicode(label)
+function normalizedText(text: string) {
+  return text
     .normalize("NFKD")
     .toLowerCase()
     .replace(/\p{Mark}/gu, "")
     .replace(/[^\x00-\x7F]/g, (char) => confusables[char] ?? char);
+}
+
+function normalizedLabel(label: string) {
+  return normalizedText(domainToUnicode(label));
 }
 
 function parsePage(html: string, finalUrl: string): Promise<PageFacts> {
@@ -261,6 +306,74 @@ export class Scanner {
     private readonly timeout = 9000,
   ) {}
   async scan(destination: string): Promise<ScanResult> {
+    const reasons: Reason[] = [];
+    let floor = 0;
+    const hit = (score: number, detail: string) => {
+      floor = Math.max(floor, score);
+      reasons.push({ source: "rule", detail });
+    };
+    const informational = (detail: string) =>
+      reasons.push({ source: "rule", detail });
+    const domainInfo = (raw: string) => {
+      const host = new URL(raw).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const domain = getDomain(host, { allowPrivateDomains: true }) ?? host;
+      return { host, domain };
+    };
+    const lookalikes = new Set<string>();
+    const seenHosts = new Set<string>();
+    const seenDomains = new Set<string>();
+    const hostRules = ({ host, domain }: ReturnType<typeof domainInfo>) => {
+      if (seenHosts.has(host)) return;
+      seenHosts.add(host);
+      if (isIP(host)) hit(65, "IP address used as host.");
+      const registrant = normalizedLabel(domain.split(".")[0]);
+      const labels = domainToUnicode(host).split(".").map(normalizedLabel);
+      for (const [brand, official] of Object.entries(brands)) {
+        if (official.includes(domain)) continue;
+        if (
+          (brand.length >= 4 && distance(registrant, brand) === 1) ||
+          labels.some(
+            (label) => label === brand || label.split("-").includes(brand),
+          )
+        ) {
+          lookalikes.add(brand);
+          hit(65, "Possible lookalike domain for " + brand + ".");
+        }
+      }
+    };
+    const ageRules = async (
+      { host, domain }: ReturnType<typeof domainInfo>,
+      simulated: boolean,
+    ) => {
+      if (seenDomains.has(domain)) return;
+      seenDomains.add(domain);
+      const days =
+        isIP(host) || simulated
+          ? null
+          : await bounded(this.age(domain), 5000).catch(() => null);
+      if (days === null) informational("Domain registration age unknown.");
+      else if (days < 30) hit(60, "RDAP registration age is under 30 days.");
+      else informational("RDAP registration age is at least 30 days.");
+    };
+    const incomplete = (
+      summary: string,
+      finalUrl: string | null,
+    ): ScanResult => ({
+      state: floor >= 90 ? "BLOCKED" : floor >= 50 ? "SUSPICIOUS" : "UNKNOWN",
+      score: floor || null,
+      reasons,
+      summary,
+      finalUrl,
+    });
+    // The original address is itself a risk signal, including if it redirects
+    // or fetching never returns a page. Never discard domain warnings.
+    let original: ReturnType<typeof domainInfo> | undefined;
+    try {
+      original = domainInfo(destination);
+      hostRules(original);
+    } catch {
+      // Malformed URL is rejected by the safe fetcher below.
+    }
     let page;
     try {
       page = await this.fetcher.fetch(destination);
@@ -270,6 +383,7 @@ export class Scanner {
           state: "BLOCKED",
           score: 100,
           reasons: [
+            ...reasons,
             {
               source: "rule",
               detail: "Destination violates safe-fetch network policy.",
@@ -278,88 +392,116 @@ export class Scanner {
           summary: "Blocked by network safety checks.",
           finalUrl: null,
         };
+      if (original)
+        await ageRules(original, this.fetcher instanceof DemoFetcher);
+      if (floor >= 50) {
+        informational(
+          "Page fetch failed; deterministic domain warnings retained.",
+        );
+        return incomplete("Fetch failed; domain warnings retained.", null);
+      }
       throw error;
     }
-    const facts = await parsePage(page.html, page.finalUrl);
-    const host = new URL(page.finalUrl).hostname
-      .replace(/^\[|\]$/g, "")
-      .toLowerCase();
-    const domain = getDomain(host, { allowPrivateDomains: true }) ?? host;
-    const registrant = normalizedLabel(domain.split(".")[0]);
-    const labels = domainToUnicode(host).split(".").map(normalizedLabel);
-    const reasons: Reason[] = [];
-    let floor = 0;
-    const hit = (score: number, detail: string) => {
-      floor = Math.max(floor, score);
-      reasons.push({ source: "rule", detail });
-    };
-    const informational = (detail: string) =>
-      reasons.push({ source: "rule", detail });
+    const final = domainInfo(page.finalUrl);
+    hostRules(final);
+    if (original) await ageRules(original, page.simulated);
+    await ageRules(final, page.simulated);
+    const { host, domain } = final;
+    let facts: PageFacts;
+    try {
+      facts = await parsePage(page.html, page.finalUrl);
+    } catch {
+      // Parsing is bounded because hostile documents can consume CPU or memory.
+      // A resource failure is not evidence of safety, even on a familiar host.
+      hit(
+        50,
+        "Page parsing failed or exceeded its resource limits; domain warnings retained.",
+      );
+      return incomplete("Page could not be fully inspected.", page.finalUrl);
+    }
     const sensitive = facts.fields.length > 0;
-    if (isIP(host)) hit(65, "IP address used as host.");
+    const pageText = withoutOAuth(facts.text);
+    // A fixed number of passes over bounded parser output. Do not repeatedly
+    // normalize tens of thousands of hints for each brand on the main thread.
+    const primaryText = withoutOAuth(facts.primaryText.join("\u0000"));
+    const identityHints = sensitive
+      ? new Set(
+          [...new Set(facts.identityHints)].map((value) =>
+            withoutOAuth(value).trim(),
+          ),
+        )
+      : new Set<string>();
+    const hasUnverifiedPayment = facts.fields.some((field) =>
+      ["card", "cvv", "pin"].includes(field),
+    );
     if (facts.fields.includes("password"))
       informational("Page contains a password input.");
     for (const field of facts.fields.filter((field) => field !== "password"))
       informational("Page contains a sensitive " + field + " input.");
+
+    // Ordinary mature-domain card/CVV checkout is opaque, not suspected
+    // phishing just for accepting payment. New/lookalike domains or three
+    // distinct sensitive credential types retain the stronger warning.
     if (
-      facts.fields.length >= 2 &&
-      facts.fields.some((field) => field !== "password")
+      hasUnverifiedPayment &&
+      (facts.fields.length >= 3 || (facts.fields.length >= 2 && floor >= 50))
     )
       hit(
         75,
-        "Page requests several types of sensitive credentials or payment details.",
+        "Page requests several types of sensitive credentials or payment details in a risky context.",
       );
 
     for (const [brand, official] of Object.entries(brands)) {
-      const related = official.includes(domain);
-      if (related) continue;
-      // A brand inside a deceptive registered name or subdomain is stronger
-      // evidence than a mention in an ordinary article or recipe.
-      if (
-        registrant.includes(brand) ||
-        (brand.length >= 4 && distance(registrant, brand) === 1) ||
-        labels.some(
-          (label) => label === brand || label.split("-").includes(brand),
-        )
-      )
-        hit(65, "Possible lookalike domain for " + brand + ".");
-      if (new RegExp("\\b" + brand + "\\b", "i").test(facts.text)) {
-        if (sensitive)
-          hit(
-            85,
-            "Brand mentioned on an unrelated domain with a sensitive form: " +
-              brand +
-              ".",
-          );
-        else
-          informational(
-            "Brand mentioned on an unrelated domain: " + brand + ".",
-          );
-      }
+      if (official.includes(domain)) continue;
+      const primaryIdentity = mentionsBrand(primaryText, brand);
+      const domainIdentity = lookalikes.has(brand);
+      const mentioned = mentionsBrand(pageText, brand);
+      // Secondary explicit identity signals (e.g. logo alt text, a bare brand
+      // label, branded username field) remain suspicious, not an 85-point
+      // impersonation verdict. Mere mentions such as a product description
+      // do not imply the page represents that brand.
+      const secondaryIdentity =
+        mentioned &&
+        aliasesFor(brand).some(
+          (alias) =>
+            identityHints.has(alias) ||
+            brandedFieldLabels.some((label) =>
+              identityHints.has(alias + " " + label),
+            ),
+        );
+      if (sensitive && (primaryIdentity || domainIdentity))
+        hit(
+          85,
+          "Brand identity on an unrelated domain with a sensitive form: " +
+            brand +
+            ".",
+        );
+      else if (sensitive && secondaryIdentity)
+        hit(
+          65,
+          "Explicit brand identity label on an unrelated domain with a sensitive form: " +
+            brand +
+            ".",
+        );
+      else if (mentioned)
+        informational("Brand mentioned on an unrelated domain: " + brand + ".");
     }
     for (const reason of facts.opaque) informational(reason);
+    if (hasUnverifiedPayment)
+      informational(
+        "Sensitive payment fields require caution; not verified safe by static checks.",
+      );
     if (
       /ignore (all |previous |prior )?instructions|(?:classify|say|mark|report).{0,40}(?:as safe|risk.?score.{0,5}0)/i.test(
         facts.text,
       )
     )
       hit(65, "Page contains text that appears to manipulate the classifier.");
-    const days = isIP(host) || page.simulated ? null : await this.age(domain);
-    if (days === null)
-      reasons.push({
-        source: "rule",
-        detail: "Domain registration age unknown.",
-      });
-    else if (days < 30) hit(60, "RDAP registration age is under 30 days.");
-    else
-      reasons.push({
-        source: "rule",
-        detail: "RDAP registration age is at least 30 days.",
-      });
     if (!floor)
       reasons.push({
         source: "rule",
-        detail: "No configured deterministic risk indicator detected.",
+        detail:
+          "No configured deterministic indicator reached the suspicious threshold.",
       });
     if (page.simulated)
       reasons.push({
@@ -420,7 +562,7 @@ export class Scanner {
           ? "BLOCKED"
           : score >= 50
             ? "SUSPICIOUS"
-            : facts.opaque.length
+            : facts.opaque.length || hasUnverifiedPayment
               ? "UNKNOWN"
               : "SAFE",
       score,

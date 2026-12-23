@@ -132,7 +132,7 @@ test("H4: opaque pages and cross-site redirects are not verified SAFE", async ()
 test("H4: sensitive payment fields and deceptive hosted domains are suspicious", async () => {
   const variants: Array<[string, string]> = [
     [
-      "ordinary.example",
+      "paypal-checkout.example",
       '<h1>Checkout</h1><label>Card number<input></label><label for="cv">CVV</label><input id="cv">',
     ],
     [
