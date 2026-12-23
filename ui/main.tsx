@@ -119,10 +119,18 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
     [error, setError] = useState("");
   useEffect(() => {
     let active = true;
+    let initialOrigin: string | undefined;
     const refresh = () =>
       api<Link>("/preview/" + encodeURIComponent(code))
         .then((l) => {
           if (active) {
+            const destinationOrigin = new URL(l.destination).origin;
+            if (initialOrigin && destinationOrigin !== initialOrigin) {
+              // Reload the document's narrowly scoped form-action policy.
+              window.location.reload();
+              return;
+            }
+            initialOrigin = destinationOrigin;
             setLink(l);
             setError("");
           }

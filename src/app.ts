@@ -296,10 +296,30 @@ export function createApp(deps: {
         maxAge: "1y",
       }),
     );
-    for (const route of ["/", "/login", "/signup", "/dashboard", "/p/:code"])
+    for (const route of ["/", "/login", "/signup", "/dashboard"])
       app.get(route, (_req, res) =>
         res.sendFile(path.join(root, "index.html")),
       );
+    app.get("/p/:code", async (req, res) => {
+      const link = await store.lookup(req.params.code);
+      // A same-origin form must send its Origin header. Do not expose the
+      // preview URL to the external destination. Chromium also applies
+      // form-action to redirects, so allow only this preview's validated
+      // destination origin in addition to self, never arbitrary hosts.
+      res.set("Referrer-Policy", "same-origin");
+      if (link && link.state !== "BLOCKED") {
+        const target = parseDestination(link.destination).origin;
+        const policy = String(res.getHeader("Content-Security-Policy") ?? "");
+        res.set(
+          "Content-Security-Policy",
+          policy.replace(
+            /form-action 'self'(?=;|$)/,
+            "form-action 'self' " + target,
+          ),
+        );
+      }
+      res.sendFile(path.join(root, "index.html"));
+    });
   }
   app.get("/:code", async (req, res) => {
     const l = await store.lookup(req.params.code);

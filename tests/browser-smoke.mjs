@@ -50,6 +50,9 @@ try {
     ),
   ]);
   assert.equal(continuation.request().method(), "POST");
+  const continuationHeaders = await continuation.request().allHeaders();
+  assert.equal(continuationHeaders.origin, "http://localhost:8080");
+  assert.equal(continuationHeaders["sec-fetch-site"], "same-origin");
   assert.equal(continuation.status(), 302);
   assert.equal(
     continuation.headers().location,
