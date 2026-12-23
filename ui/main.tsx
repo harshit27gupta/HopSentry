@@ -79,7 +79,7 @@ function Shell({
               ↗
             </span>
             <span>
-              LinkGuard
+              HopSentry
               <span className="block text-xs font-normal text-slate-400">
                 Verify before you visit
               </span>
@@ -181,6 +181,12 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
             </p>
             <p className="text-sm mt-2 text-slate-400">
               Risk score: {link.risk_score ?? "Not available"}
+            </p>
+            <p className="text-xs text-slate-400 mt-2">
+              Last scanned:{" "}
+              {link.scanned_at
+                ? new Date(link.scanned_at).toLocaleString()
+                : "Not yet scanned"}
             </p>
             <ul className="space-y-2 my-5">
               {link.reasons.map((reason, i) => (
@@ -381,6 +387,7 @@ function Dashboard({
     [editing, setEditing] = useState<Link | null>(null),
     [analytics, setAnalytics] = useState<Analytics | null>(null),
     [selected, setSelected] = useState<string>("");
+  const [copied, setCopied] = useState<string>("");
   const refresh = () =>
     api<Link[]>("/links")
       .then(setLinks)
@@ -552,6 +559,21 @@ function Dashboard({
               >
                 Preview
               </a>
+              <button
+                className="secondary"
+                onClick={() => {
+                  void navigator.clipboard
+                    .writeText(location.origin + "/" + l.code)
+                    .then(() => setCopied(l.id))
+                    .catch(() =>
+                      setError(
+                        "Copy unavailable; select the short URL instead.",
+                      ),
+                    );
+                }}
+              >
+                {copied === l.id ? "Copied!" : "Copy short link"}
+              </button>
               <button className="secondary" onClick={() => setEditing(l)}>
                 Edit
               </button>

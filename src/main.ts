@@ -52,13 +52,20 @@ async function work(kind: "scans" | "clicks") {
     } catch {
       /* Redis/DB recover; SQL outbox retains scans */
     }
+    if (kind === "scans") {
+      try {
+        await worker.processDue();
+      } catch {
+        /* durable SQL recovery on next poll */
+      }
+    }
     await new Promise((r) => setTimeout(r, 500));
   }
 }
 void work("scans");
 void work("clicks");
 const server = app.listen(Number(process.env.PORT ?? 8080), "0.0.0.0", () =>
-  console.log("LinkGuard listening"),
+  console.log("HopSentry listening"),
 );
 for (const signal of ["SIGINT", "SIGTERM"])
   process.on(signal, () => {

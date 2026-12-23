@@ -101,12 +101,10 @@ export function createApp(deps: {
     async (req, res) => {
       const { email, password } = credentials.parse(req.body);
       const user = await auth.signup(email, password);
-      res
-        .status(201)
-        .json({
-          email,
-          csrf: await auth.session(user, res, req.cookies.session),
-        });
+      res.status(201).json({
+        email,
+        csrf: await auth.session(user, res, req.cookies.session),
+      });
     },
   );
   app.post(

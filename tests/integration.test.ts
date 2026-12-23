@@ -221,7 +221,7 @@ test("duplicate click events counted only once and pending stream message recove
   await redis.xadd(streams.clicks, "*", "data", JSON.stringify(event));
   await redis.xreadgroup(
     "GROUP",
-    "linkguard-workers",
+    "hopsentry-workers",
     "crashed",
     "COUNT",
     1,
@@ -375,4 +375,30 @@ test("worker crash leaves an expired job lease; next stream delivery recovers it
   assert.equal(job.state, "done");
   assert.equal(job.attempts, 2);
   assert.equal((await ctx.store.get(u.link.owner_id, u.link.id)).state, "SAFE");
+});
+test("durable scan proceeds without Redis and an erased stream is not a lost scan", async () => {
+  const ctx = createApp(deps());
+  const u = await newLink(ctx, "no-redis-scan");
+  const broken = makeRedis("redis://127.0.0.1:1");
+  broken.on("error", () => {});
+  try {
+    const worker = new QueueWorker(db, broken, new Scanner(fetcher, fake));
+    // Simulate a successful enqueue followed by complete Redis data loss.
+    await redis.flushdb();
+    await worker.processDue();
+    assert.equal(
+      (await ctx.store.get(u.link.owner_id, u.link.id)).state,
+      "SAFE",
+    );
+    assert.equal(
+      (
+        await db.query("SELECT state FROM scan_jobs WHERE link_id=$1", [
+          u.link.id,
+        ])
+      ).rows[0].state,
+      "done",
+    );
+  } finally {
+    broken.disconnect();
+  }
 });

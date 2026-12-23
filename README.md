@@ -1,4 +1,4 @@
-# LinkGuard
+# HopSentry
 
 A security-oriented URL shortener with asynchronous page inspection, deterministic signals and an optional Gemini classifier. Redirects never contact the destination or AI.
 
@@ -22,7 +22,7 @@ flowchart LR
   Worker -->|version and lease fenced result / idempotent click insertion| PG
 ```
 
-Single Express app with one background worker loop, PostgreSQL, and Redis. The worker dispatches due jobs from a SQL outbox into Redis Streams, consumes with a consumer group, and recovers pending entries with XAUTOCLAIM. The job itself is leased and fenced; a late or superseded scan cannot overwrite a newer link version. Redis is not the source of truth for verdicts: every public navigation checks the current enabled status and revision in PostgreSQL before using any cached snapshot. Editing, disabling, deleting, and scanning increment or invalidate revisions. Click IDs prevent double counting; Redis failure falls back to PostgreSQL.
+Single Express app with one background worker loop, PostgreSQL, and Redis. The worker dispatches due jobs from a SQL outbox into Redis Streams, consumes with a consumer group, and recovers pending entries with XAUTOCLAIM. The SQL queue is always polled independently; scans continue even when Redis is unavailable. Streams are only wake-up notifications for scans. The job itself is leased and fenced; a late or superseded scan cannot overwrite a newer link version. Redis is not the source of truth for verdicts: every public navigation checks the current enabled status and revision in PostgreSQL before using any cached snapshot. Editing, disabling, deleting, and scanning increment or invalidate revisions; cache entries expire after 30 seconds. Click IDs prevent double counting; Redis failure falls back to PostgreSQL.
 
 ## Run locally (Docker Compose)
 
@@ -66,7 +66,7 @@ npm run test:unit
 npm test
 ```
 
-The full suite requires a running Docker daemon; Testcontainers starts real PostgreSQL and Redis with the same image tags as Compose. No mocking of database or stream semantics. Network-policy tests inject controlled DNS/transport to deterministically check rebinding and redirects. Demo fixtures and fake AI are isolated adapters. GitHub Actions executes the same commands.
+The full suite requires a running Docker daemon and local TCP sockets; Testcontainers starts real PostgreSQL and Redis with the same image tags as Compose. No mocking of database or stream semantics. Network-policy tests inject controlled DNS/transport to deterministically check rebinding and redirects. A separate transport test verifies actual pinning and byte limits on an isolated local fixture; the public scanner still rejects local IPs and test ports. Demo fixtures and fake AI are isolated adapters. GitHub Actions executes the same commands.
 
 ## Known limitations
 

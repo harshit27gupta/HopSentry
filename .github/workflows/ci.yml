@@ -1,4 +1,4 @@
-name: LinkGuard validation
+name: HopSentry validation
 on:
   push:
   pull_request:
@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +30,7 @@ jobs:
           path: test-output.txt
           retention-days: 14
   browser:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -60,7 +60,7 @@ jobs:
             preview-evidence.png
             dashboard-evidence.png
           retention-days: 14
-      - run: docker compose logs
+      - run: test ! -f .env || docker compose logs
         if: failure()
-      - run: docker compose down -v
+      - run: test ! -f .env || docker compose down -v
         if: always()

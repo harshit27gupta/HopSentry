@@ -4,8 +4,8 @@ import type { Pool } from "pg";
 import { transaction } from "./config.js";
 import type { Scanner, ScanResult } from "./scanner.js";
 
-export const streams = { scans: "linkguard:scans", clicks: "linkguard:clicks" };
-const group = "linkguard-workers";
+export const streams = { scans: "hopsentry:scans", clicks: "hopsentry:clicks" };
+const group = "hopsentry-workers";
 type Message = [string, string[]];
 export type Click = {
   id: string;
@@ -16,7 +16,7 @@ export type Click = {
 };
 export async function saveClick(db: Pool, click: Click) {
   await db.query(
-    `INSERT INTO clicks(id,link_id,clicked_at,device,referrer)
+    `INSERT INTO clicks(id,link_id,created_at,device,referrer)
     SELECT $1,id,$3,$4,$5 FROM links WHERE id=$2 ON CONFLICT(id) DO NOTHING`,
     [click.id, click.linkId, click.time, click.device, click.referrer],
   );
@@ -34,6 +34,7 @@ export async function recordClick(db: Pool, redis: Redis, click: Click) {
 }
 export class QueueWorker {
   private readonly consumer = randomUUID();
+  private readonly recoveryCursor = new Map<string, string>();
   constructor(
     private readonly db: Pool,
     private readonly redis: Redis,
@@ -67,6 +68,18 @@ export class QueueWorker {
         [job.link_id, job.version],
       );
     }
+  }
+  // The stream is only a notification. Even if Redis is down or its
+  // entire stream history is lost, a due SQL job can still be claimed.
+  async processDue() {
+    const job = (
+      await this.db.query<{ link_id: string; version: number }>(`
+      SELECT link_id,version FROM scan_jobs
+      WHERE (state='queued' AND ready_at<=now())
+         OR (state='running' AND lease_until<=now())
+      ORDER BY ready_at,link_id,version LIMIT 1`)
+    ).rows[0];
+    if (job) await this.scan(job.link_id, job.version);
   }
   async scan(linkId: string, version: number) {
     const token = randomUUID();
@@ -171,10 +184,11 @@ export class QueueWorker {
       group,
       this.consumer,
       this.reclaimMs,
-      "0-0",
+      this.recoveryCursor.get(stream) ?? "0-0",
       "COUNT",
       20,
     )) as unknown as [string, Message[], string[]];
+    this.recoveryCursor.set(stream, recovered[0]);
     if (recovered[1].length) return recovered[1];
     const fresh = (await this.redis.xreadgroup(
       "GROUP",
