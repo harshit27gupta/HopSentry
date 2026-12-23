@@ -43,10 +43,13 @@ try {
       body: "Isolated demo destination",
     }),
   );
-  const [, continuation] = await Promise.all([
+  const [, continuation, outboundRequest] = await Promise.all([
     page.getByRole("button", { name: "Continue to destination" }).click(),
     page.waitForResponse((response) =>
       response.url().endsWith("/go/browser-scam"),
+    ),
+    page.waitForRequest(
+      (request) => request.url() === "https://paypal-account.example.invalid/",
     ),
   ]);
   assert.equal(continuation.request().method(), "POST");
@@ -60,7 +63,28 @@ try {
     continuation.headers().location,
     "https://paypal-account.example.invalid/",
   );
-  await page.waitForURL("https://paypal-account.example.invalid/");
+  // .invalid is deliberately non-resolving and Playwright may not intercept
+  // redirected requests. Verify the browser actually issued an outbound GET;
+  // a CSP-blocked submission/redirect is NOT success.
+  assert.equal(outboundRequest.method(), "GET");
+  assert.equal(outboundRequest.redirectedFrom()?.url(), continuation.url());
+  const outboundResponse = await outboundRequest.response();
+  if (!outboundResponse) {
+    const reason = outboundRequest.failure()?.errorText ?? "";
+    assert.match(
+      reason,
+      /ERR_NAME_NOT_RESOLVED|ERR_TUNNEL_CONNECTION_FAILED|ERR_CONNECTION_REFUSED/,
+    );
+    console.log(
+      "PASS: warning continuation followed to intentionally non-resolving demo domain:",
+      reason,
+    );
+  } else {
+    assert.equal(outboundResponse.status(), 200);
+    console.log(
+      "PASS: warning continuation followed to intercepted demo content",
+    );
+  }
 
   await page.goto("http://localhost:8080/dashboard");
   await page
