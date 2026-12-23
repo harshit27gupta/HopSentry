@@ -1,0 +1,61 @@
+import { chromium } from "playwright";
+import assert from "node:assert/strict";
+const browser = await chromium.launch({ headless: true });
+try {
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.goto("http://localhost:8080/");
+  await page.getByRole("button", { name: "New here? Sign up" }).click();
+  await page
+    .getByLabel("Email address")
+    .fill("browser-" + Date.now() + "@example.com");
+  await page
+    .getByLabel("Password (at least 10 characters)")
+    .fill("browser-smoke-password");
+  await page.getByRole("button", { name: "Sign up", exact: true }).click();
+  await page.getByRole("heading", { name: "Your links" }).waitFor();
+  await page.getByRole("button", { name: "Safe demo URL" }).click();
+  await page.getByLabel("Custom code (optional)").fill("browser-safe");
+  await page.getByRole("button", { name: "Shorten link" }).click();
+  const card = page.locator("article").filter({ hasText: "browser-safe" });
+  await card.getByText("SAFE", { exact: true }).waitFor({ timeout: 30000 });
+  await page.getByRole("button", { name: "Fake scam demo URL" }).click();
+  await page.getByLabel("Custom code (optional)").fill("browser-scam");
+  await page.getByRole("button", { name: "Shorten link" }).click();
+  const scam = page.locator("article").filter({ hasText: "browser-scam" });
+  await scam
+    .getByText("SUSPICIOUS", { exact: true })
+    .waitFor({ timeout: 30000 });
+  await scam.getByRole("link", { name: "Preview" }).click();
+  await page.getByRole("heading", { name: "Proceed with caution" }).waitFor();
+  await page.getByRole("link", { name: "Continue to destination" }).waitFor();
+  assert.ok(
+    await page.getByText("SIMULATED demo page", { exact: false }).count(),
+  );
+  await page.screenshot({ path: "preview-evidence.png", fullPage: true });
+  await page.goto("http://localhost:8080/dashboard");
+  await page
+    .locator("article")
+    .filter({ hasText: "browser-safe" })
+    .getByRole("button", { name: "Disable", exact: true })
+    .click();
+  await page
+    .locator("article")
+    .filter({ hasText: "browser-safe" })
+    .getByText("Disabled", { exact: true })
+    .waitFor();
+  const direct = await context.request.get(
+    "http://localhost:8080/browser-safe",
+    { maxRedirects: 0 },
+  );
+  assert.equal(direct.status(), 404);
+  await page.screenshot({ path: "dashboard-evidence.png", fullPage: true });
+  assert.deepEqual(errors, []);
+  console.log(
+    "PASS: real browser signup, two real queued scans of demo fixtures, preview warning, disable + 404",
+  );
+} finally {
+  await browser.close();
+}

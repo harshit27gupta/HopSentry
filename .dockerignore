@@ -1,0 +1,7 @@
+node_modules
+dist
+web-dist
+.git
+.env
+*.zip
+*.log
