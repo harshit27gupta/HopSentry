@@ -34,6 +34,10 @@ const { app } = createApp({
   demo,
   fakeAI: ai instanceof FakeAI,
   webDir: "web-dist",
+  trustedProxyCidrs: (process.env.TRUST_PROXY_CIDRS ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean),
 });
 const worker = new QueueWorker(
   db,
@@ -46,7 +50,8 @@ async function work(kind: "scans" | "clicks") {
     try {
       await worker.init();
       if (kind === "scans") await worker.dispatch();
-      await worker.consume(streams[kind]);
+      const consumed = await worker.consume(streams[kind]);
+      if (kind === "clicks" && consumed > 0) continue;
       if (kind === "scans")
         await db.query("DELETE FROM sessions WHERE expires_at<=now()");
     } catch {

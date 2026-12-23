@@ -30,11 +30,33 @@ try {
     .waitFor({ timeout: 30000 });
   await scam.getByRole("link", { name: "Preview" }).click();
   await page.getByRole("heading", { name: "Proceed with caution" }).waitFor();
-  await page.getByRole("link", { name: "Continue to destination" }).waitFor();
+  await page.getByRole("button", { name: "Continue to destination" }).waitFor();
   assert.ok(
     await page.getByText("SIMULATED demo page", { exact: false }).count(),
   );
   await page.screenshot({ path: "preview-evidence.png", fullPage: true });
+  // Never visit a real suspicious site; intercept the isolated fake fixture.
+  await page.route("https://paypal-account.example.invalid/**", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/plain",
+      body: "Isolated demo destination",
+    }),
+  );
+  const [, continuation] = await Promise.all([
+    page.getByRole("button", { name: "Continue to destination" }).click(),
+    page.waitForResponse((response) =>
+      response.url().endsWith("/go/browser-scam"),
+    ),
+  ]);
+  assert.equal(continuation.request().method(), "POST");
+  assert.equal(continuation.status(), 302);
+  assert.equal(
+    continuation.headers().location,
+    "https://paypal-account.example.invalid/",
+  );
+  await page.waitForURL("https://paypal-account.example.invalid/");
+
   await page.goto("http://localhost:8080/dashboard");
   await page
     .locator("article")

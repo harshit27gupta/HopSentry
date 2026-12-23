@@ -14,17 +14,82 @@ export type Click = {
   device: string;
   referrer: string;
 };
-export async function saveClick(db: Pool, click: Click) {
+export const CLICK_BACKLOG = 1000;
+const CLICK_WINDOW_SECONDS = 60;
+const CLICK_VISITOR_MAX = 60;
+const fallbackWindows = new Map<string, { count: number; expires: number }>();
+
+function allowFallback(visitor: string) {
+  const now = Date.now();
+  const old = fallbackWindows.get(visitor);
+  if (old && old.expires > now) return ++old.count <= CLICK_VISITOR_MAX;
+  // Limit both analytics work and in-process cardinality during a Redis outage.
+  if (fallbackWindows.size >= 10_000) {
+    for (const [key, window] of fallbackWindows) {
+      if (window.expires <= now) fallbackWindows.delete(key);
+    }
+    if (fallbackWindows.size >= 10_000 && !fallbackWindows.has(visitor))
+      return false;
+  }
+  fallbackWindows.set(visitor, {
+    count: 1,
+    expires: now + CLICK_WINDOW_SECONDS * 1000,
+  });
+  return true;
+}
+
+async function saveClicks(db: Pool, clicks: Click[]) {
+  if (!clicks.length) return;
   await db.query(
     `INSERT INTO clicks(id,link_id,created_at,device,referrer)
-    SELECT $1,id,$3,$4,$5 FROM links WHERE id=$2 ON CONFLICT(id) DO NOTHING`,
-    [click.id, click.linkId, click.time, click.device, click.referrer],
+    SELECT e.id,l.id,e.time,e.device,e.referrer
+    FROM jsonb_to_recordset($1::jsonb) AS e(id uuid,"linkId" uuid,time timestamptz,device text,referrer text)
+    JOIN links l ON l.id=e."linkId" ON CONFLICT(id) DO NOTHING`,
+    [JSON.stringify(clicks)],
   );
 }
-export async function recordClick(db: Pool, redis: Redis, click: Click) {
+
+export async function saveClick(db: Pool, click: Click) {
+  await saveClicks(db, [click]);
+}
+
+export async function recordClick(
+  db: Pool,
+  redis: Redis,
+  click: Click,
+  visitorHash?: string,
+) {
   try {
-    await redis.xadd(streams.clicks, "*", "data", JSON.stringify(click));
+    if (!visitorHash) {
+      await redis.xadd(
+        streams.clicks,
+        "MAXLEN",
+        "=",
+        CLICK_BACKLOG,
+        "*",
+        "data",
+        JSON.stringify(click),
+      );
+      return;
+    }
+    // Rate and append are atomic. The stream is intentionally lossy at its cap:
+    // analytics may drop under overload, but redirects and scan jobs must survive.
+    await redis.eval(
+      `local n=redis.call('INCR',KEYS[1])
+      if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end
+      if n>tonumber(ARGV[2]) then return 0 end
+      redis.call('XADD',KEYS[2],'MAXLEN','=',ARGV[3],'*','data',ARGV[4])
+      return 1`,
+      2,
+      "rate:clicks:" + visitorHash,
+      streams.clicks,
+      CLICK_WINDOW_SECONDS,
+      CLICK_VISITOR_MAX,
+      CLICK_BACKLOG,
+      JSON.stringify(click),
+    );
   } catch {
+    if (visitorHash && !allowFallback(visitorHash)) return;
     try {
       await saveClick(db, click);
     } catch {
@@ -62,7 +127,15 @@ export class QueueWorker {
       AND (last_enqueued_at IS NULL OR last_enqueued_at < now()-interval '5 seconds') ORDER BY ready_at LIMIT 50`)
     ).rows;
     for (const job of jobs) {
-      await this.redis.xadd(streams.scans, "*", "data", JSON.stringify(job));
+      await this.redis.xadd(
+        streams.scans,
+        "MAXLEN",
+        "=",
+        1000,
+        "*",
+        "data",
+        JSON.stringify(job),
+      );
       await this.db.query(
         "UPDATE scan_jobs SET last_enqueued_at=now() WHERE link_id=$1 AND version=$2",
         [job.link_id, job.version],
@@ -134,7 +207,14 @@ export class QueueWorker {
       };
     }
     const old = await transaction(this.db, async (db) => {
-      // Lock and fence the job itself; a reclaimed worker cannot write results.
+      // Edits and deletes take the link lock first. Use the same ordering when
+      // finishing because an edit now deletes superseded job rows.
+      const link = await db.query(
+        "SELECT 1 FROM links WHERE id=$1 FOR UPDATE",
+        [linkId],
+      );
+      if (!link.rowCount) return null;
+      // Fence the job itself; a reclaimed worker cannot write results.
       const job = (
         await db.query(
           "SELECT 1 FROM scan_jobs WHERE link_id=$1 AND version=$2 AND lease_token=$3 AND state='running' AND lease_until>now() FOR UPDATE",
@@ -179,6 +259,7 @@ export class QueueWorker {
     }
   }
   private async receive(stream: string): Promise<Message[]> {
+    const batchSize = stream === streams.clicks ? 100 : 20;
     const recovered = (await this.redis.xautoclaim(
       stream,
       group,
@@ -186,7 +267,7 @@ export class QueueWorker {
       this.reclaimMs,
       this.recoveryCursor.get(stream) ?? "0-0",
       "COUNT",
-      20,
+      batchSize,
     )) as unknown as [string, Message[], string[]];
     this.recoveryCursor.set(stream, recovered[0]);
     if (recovered[1].length) return recovered[1];
@@ -195,7 +276,7 @@ export class QueueWorker {
       group,
       this.consumer,
       "COUNT",
-      20,
+      batchSize,
       "STREAMS",
       stream,
       ">",
@@ -203,12 +284,24 @@ export class QueueWorker {
     return fresh?.[0]?.[1] ?? [];
   }
   async consume(stream: string) {
-    for (const [id, fields] of await this.receive(stream)) {
-      const data = JSON.parse(fields[fields.indexOf("data") + 1]);
-      if (stream === streams.clicks) await saveClick(this.db, data);
-      else await this.scan(data.link_id, data.version);
-      await this.redis.xack(stream, group, id);
-      await this.redis.xdel(stream, id);
+    const messages = await this.receive(stream);
+    if (stream === streams.clicks && messages.length) {
+      const clicks = messages.map(
+        ([, fields]) => JSON.parse(fields[fields.indexOf("data") + 1]) as Click,
+      );
+      await saveClicks(this.db, clicks);
+      const ids = messages.map(([id]) => id);
+      // ACK only after the transaction succeeds; duplicate delivery is safe.
+      await this.redis.xack(stream, group, ...ids);
+      await this.redis.xdel(stream, ...ids);
+    } else {
+      for (const [id, fields] of messages) {
+        const data = JSON.parse(fields[fields.indexOf("data") + 1]);
+        await this.scan(data.link_id, data.version);
+        await this.redis.xack(stream, group, id);
+        await this.redis.xdel(stream, id);
+      }
     }
+    return messages.length;
   }
 }

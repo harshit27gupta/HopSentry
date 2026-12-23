@@ -40,15 +40,18 @@ export class Auth {
       return next(new HttpError(403, "Invalid request origin"));
     next();
   };
-  limit(bucket: string, max: number, seconds: number) {
-    return async (req: Request, _res: Response, next: NextFunction) => {
+  limit(
+    bucket: string,
+    max: number,
+    seconds: number,
+    identify: (req: AuthedRequest) => string = (req) => req.ip ?? "unknown",
+  ) {
+    return async (req: AuthedRequest, _res: Response, next: NextFunction) => {
       const key =
         "rate:" +
         bucket +
         ":" +
-        createHmac("sha256", this.secret)
-          .update(req.ip ?? "unknown")
-          .digest("hex");
+        createHmac("sha256", this.secret).update(identify(req)).digest("hex");
       try {
         const count = Number(
           await this.redis.eval(

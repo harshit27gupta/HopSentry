@@ -71,6 +71,14 @@ export class LinkStore {
       const code = custom ?? this.generate();
       if (!validCode(code)) continue;
       const result = await transaction(this.db, async (db) => {
+        // Serialize quota checks for this owner even across app instances.
+        await db.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [owner]);
+        const count = await db.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM links WHERE owner_id=$1",
+          [owner],
+        );
+        if (count.rows[0].n >= 100)
+          throw new HttpError(409, "Link quota reached (100)");
         const r = await db.query<Link>(
           "INSERT INTO links(id,owner_id,code,destination) VALUES($1,$2,$3,$4) ON CONFLICT(code) DO NOTHING RETURNING *",
           [randomUUID(), owner, code, destination],
@@ -139,11 +147,17 @@ export class LinkStore {
           [id, url ?? old.destination, patch.enabled ?? old.enabled, changed],
         )
       ).rows[0];
-      if (changed)
+      if (changed) {
+        // A running older worker cannot finish once its fenced job row is removed.
+        await db.query(
+          "DELETE FROM scan_jobs WHERE link_id=$1 AND version<>$2",
+          [id, link.version],
+        );
         await db.query("INSERT INTO scan_jobs(link_id,version) VALUES($1,$2)", [
           id,
           link.version,
         ]);
+      }
       return { old, link };
     });
     await this.invalidate(result.old);

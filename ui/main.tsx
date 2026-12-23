@@ -9,6 +9,7 @@ type Link = {
   destination: string;
   enabled: boolean;
   version: number;
+  continue_token?: string | null;
   state: State;
   risk_score: number | null;
   reasons: { source: string; detail: string }[];
@@ -202,18 +203,23 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
               ))}
             </ul>
             <div className="flex flex-wrap gap-3">
-              {link.state !== "BLOCKED" && (
-                <a
-                  className="primary rounded-lg px-4 py-3 font-semibold"
-                  href={
-                    "/go/" +
-                    encodeURIComponent(link.code) +
-                    "?v=" +
-                    link.version
-                  }
+              {link.state !== "BLOCKED" && link.continue_token && (
+                <form
+                  method="post"
+                  action={"/go/" + encodeURIComponent(link.code)}
                 >
-                  Continue to destination ↗
-                </a>
+                  <input
+                    type="hidden"
+                    name="token"
+                    value={link.continue_token}
+                  />
+                  <button
+                    type="submit"
+                    className="primary rounded-lg px-4 py-3 font-semibold"
+                  >
+                    Continue to destination ↗
+                  </button>
+                </form>
               )}
               <a className="secondary rounded-lg px-4 py-3" href="/">
                 Leave this page

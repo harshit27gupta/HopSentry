@@ -98,11 +98,19 @@ test("all five states, no-store redirects, blocked cannot continue, disabled/del
     const preview = await agent.get("/api/preview/testlink").expect(200);
     assert.equal(preview.body.state, state);
     if (state === "BLOCKED") await agent.get("/go/testlink?v=1").expect(403);
-    else
+    else {
       await agent
         .get("/go/testlink?v=1")
         .expect(302)
+        .expect("Location", "/p/testlink");
+      await agent
+        .post("/go/testlink")
+        .set({ Origin: origin, "Sec-Fetch-Site": "same-origin" })
+        .type("form")
+        .send({ token: preview.body.continue_token })
+        .expect(302)
         .expect("Location", "https://example.com/");
+    }
   }
   await agent
     .patch("/api/links/" + link.id)
