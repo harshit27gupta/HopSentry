@@ -86,13 +86,17 @@ try {
     );
   }
 
-  await page.goto("http://localhost:8080/dashboard");
-  await page
+  // The synthetic external domain may still be committing its error page.
+  // Reopen the dashboard in a fresh tab with the same authenticated context.
+  const dashboardPage = await context.newPage();
+  dashboardPage.on("pageerror", (error) => errors.push(error.message));
+  await dashboardPage.goto("http://localhost:8080/dashboard");
+  await dashboardPage
     .locator("article")
     .filter({ hasText: "browser-safe" })
     .getByRole("button", { name: "Disable", exact: true })
     .click();
-  await page
+  await dashboardPage
     .locator("article")
     .filter({ hasText: "browser-safe" })
     .getByText("Disabled", { exact: true })
@@ -102,7 +106,10 @@ try {
     { maxRedirects: 0 },
   );
   assert.equal(direct.status(), 404);
-  await page.screenshot({ path: "dashboard-evidence.png", fullPage: true });
+  await dashboardPage.screenshot({
+    path: "dashboard-evidence.png",
+    fullPage: true,
+  });
   assert.deepEqual(errors, []);
   console.log(
     "PASS: real browser signup, two real queued scans of demo fixtures, preview warning, disable + 404",
