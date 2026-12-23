@@ -218,6 +218,7 @@ export function createApp(deps: {
     req: express.Request,
     res: express.Response,
     l: Link,
+    json = false,
   ) {
     let referrer = "direct";
     try {
@@ -260,7 +261,8 @@ export function createApp(deps: {
         /* redirect must survive analytics failures */
       }
     }
-    res.redirect(302, l.destination);
+    if (json) res.json({ destination: l.destination });
+    else res.redirect(302, l.destination);
   }
   // A shared GET can never bypass the interstitial.
   app.get("/go/:code", async (req, res) => {
@@ -278,13 +280,26 @@ export function createApp(deps: {
       if (!l) throw new HttpError(404, "Link not found");
       if (l.state === "BLOCKED")
         throw new HttpError(403, "Blocked link cannot be opened");
+      // JSON navigation avoids form-action restrictions on downstream
+      // redirects while preserving every server-side continuation check.
+      const json =
+        req
+          .get("accept")
+          ?.split(",")
+          .some((value) => value.trim() === "application/json") ?? false;
       if (
         req.get("sec-fetch-site") !== "same-origin" ||
         req.get("origin") !== deps.origin ||
         !validContinuation(deps.rateKey, l, req.body?.token)
-      )
+      ) {
+        if (json)
+          throw new HttpError(
+            409,
+            "Preview changed or expired. Review the current warning before continuing.",
+          );
         return res.redirect(302, "/p/" + encodeURIComponent(l.code));
-      await outbound(req, res, l);
+      }
+      await outbound(req, res, l, json);
     },
   );
   if (deps.webDir) {
@@ -300,24 +315,10 @@ export function createApp(deps: {
       app.get(route, (_req, res) =>
         res.sendFile(path.join(root, "index.html")),
       );
-    app.get("/p/:code", async (req, res) => {
-      const link = await store.lookup(req.params.code);
-      // A same-origin form must send its Origin header. Do not expose the
-      // preview URL to the external destination. Chromium also applies
-      // form-action to redirects, so allow only this preview's validated
-      // destination origin in addition to self, never arbitrary hosts.
+    app.get("/p/:code", (_req, res) => {
+      // Keep Helmet's form-action 'self'. The UI performs a same-origin
+      // authorized POST, then initiates ordinary top-level navigation.
       res.set("Referrer-Policy", "same-origin");
-      if (link && link.state !== "BLOCKED") {
-        const target = parseDestination(link.destination).origin;
-        const policy = String(res.getHeader("Content-Security-Policy") ?? "");
-        res.set(
-          "Content-Security-Policy",
-          policy.replace(
-            /form-action 'self'(?=;|$)/,
-            "form-action 'self' " + target,
-          ),
-        );
-      }
       res.sendFile(path.join(root, "index.html"));
     });
   }

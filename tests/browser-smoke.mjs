@@ -57,17 +57,17 @@ try {
   assert.equal(continuationHeaders.origin, "http://localhost:8080");
   // Chromium may add Fetch Metadata after Playwright observes the intercepted
   // request. The server rejects any absent/cross-site value; the outbound
-  // Location below verifies the actual server-side acceptance.
-  assert.equal(continuation.status(), 302);
-  assert.equal(
-    continuation.headers().location,
-    "https://paypal-account.example.invalid/",
-  );
+  // signed JSON response below verifies the actual server-side acceptance.
+  assert.equal(continuation.status(), 200);
+  assert.deepEqual(await continuation.json(), {
+    destination: "https://paypal-account.example.invalid/",
+  });
   // .invalid is deliberately non-resolving and Playwright may not intercept
   // redirected requests. Verify the browser actually issued an outbound GET;
   // a CSP-blocked submission/redirect is NOT success.
   assert.equal(outboundRequest.method(), "GET");
-  assert.equal(outboundRequest.redirectedFrom()?.url(), continuation.url());
+  assert.equal(outboundRequest.redirectedFrom(), null);
+  assert.equal(outboundRequest.isNavigationRequest(), true);
   const outboundResponse = await outboundRequest.response();
   if (!outboundResponse) {
     const reason = outboundRequest.failure()?.errorText ?? "";

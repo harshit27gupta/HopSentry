@@ -117,20 +117,14 @@ function Shell({
 function Preview({ code, config }: { code: string; config: Config | null }) {
   const [link, setLink] = useState<Link | null>(null),
     [error, setError] = useState("");
+  const [continuing, setContinuing] = useState(false);
+  const [continueError, setContinueError] = useState("");
   useEffect(() => {
     let active = true;
-    let initialOrigin: string | undefined;
     const refresh = () =>
       api<Link>("/preview/" + encodeURIComponent(code))
         .then((l) => {
           if (active) {
-            const destinationOrigin = new URL(l.destination).origin;
-            if (initialOrigin && destinationOrigin !== initialOrigin) {
-              // Reload the document's narrowly scoped form-action policy.
-              window.location.reload();
-              return;
-            }
-            initialOrigin = destinationOrigin;
             setLink(l);
             setError("");
           }
@@ -148,6 +142,37 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
       clearInterval(timer);
     };
   }, [code]);
+  async function continueToDestination(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!link?.continue_token || link.state === "BLOCKED" || continuing) return;
+    setContinuing(true);
+    setContinueError("");
+    try {
+      const response = await fetch("/go/" + encodeURIComponent(link.code), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ token: link.continue_token }),
+        redirect: "error",
+        cache: "no-store",
+      });
+      const data = await response.json();
+      if (!response.ok || typeof data.destination !== "string")
+        throw new Error(
+          data.error ?? "Could not continue. Review the latest warning.",
+        );
+      const target = new URL(data.destination);
+      if (!["http:", "https:"].includes(target.protocol))
+        throw new Error("Invalid destination");
+      window.location.assign(target.href);
+    } catch (e) {
+      setContinueError(e instanceof Error ? e.message : "Could not continue.");
+      setContinuing(false);
+    }
+  }
+
   return (
     <Shell config={config}>
       <div className="max-w-2xl mx-auto card p-8">
@@ -215,6 +240,7 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
                 <form
                   method="post"
                   action={"/go/" + encodeURIComponent(link.code)}
+                  onSubmit={continueToDestination}
                 >
                   <input
                     type="hidden"
@@ -223,9 +249,10 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
                   />
                   <button
                     type="submit"
+                    disabled={continuing}
                     className="primary rounded-lg px-4 py-3 font-semibold"
                   >
-                    Continue to destination ↗
+                    {continuing ? "Continuing…" : "Continue to destination ↗"}
                   </button>
                 </form>
               )}
@@ -233,6 +260,11 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
                 Leave this page
               </a>
             </div>
+            {continueError && (
+              <p role="alert" className="mt-3 text-rose-300">
+                {continueError}
+              </p>
+            )}
           </>
         )}
       </div>
