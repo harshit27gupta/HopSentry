@@ -73,6 +73,100 @@ export class Auth {
       }
     };
   }
+  // Reserve a slot atomically per IP and email/IP so a concurrent burst
+  // cannot bypass the strict budget. Successful checks release their slot.
+  async loginWithLimits(email: string, password: string, ip: string) {
+    const keyed = (bucket: string, value: string) =>
+      "rate:" +
+      bucket +
+      ":" +
+      createHmac("sha256", this.secret).update(value).digest("hex");
+    const ipKey = keyed("loginipfailure", ip);
+    const pairKey = keyed("loginpairfailure", JSON.stringify([email, ip]));
+    const accountKey = keyed("loginaccountfailure", email);
+    const unavailable = () =>
+      new HttpError(503, "Authentication temporarily unavailable");
+    let windows: string[];
+    try {
+      windows = (await this.redis.eval(
+        `for i=1,2 do
+          if tonumber(redis.call('HGET',KEYS[i],'count') or '0')>=10 then return {} end
+        end
+        local result={}
+        for i=1,2 do
+          local window=redis.call('HGET',KEYS[i],'window')
+          if not window then
+            window=ARGV[1]
+            redis.call('HSET',KEYS[i],'window',window,'count',0)
+            redis.call('EXPIRE',KEYS[i],900)
+          end
+          redis.call('HINCRBY',KEYS[i],'count',1)
+          result[i]=window
+        end
+        return result`,
+        2,
+        ipKey,
+        pairKey,
+        randomUUID(),
+      )) as string[];
+    } catch {
+      throw unavailable();
+    }
+    if (windows.length !== 2) throw new HttpError(429, "Rate limit exceeded");
+
+    const release = async () => {
+      try {
+        await this.redis.eval(
+          `for i=1,2 do
+            if redis.call('HGET',KEYS[i],'window')==ARGV[i]
+              and tonumber(redis.call('HGET',KEYS[i],'count') or '0')>0 then
+              redis.call('HINCRBY',KEYS[i],'count',-1)
+            end
+          end
+          return 1`,
+          2,
+          ipKey,
+          pairKey,
+          windows[0],
+          windows[1],
+        );
+      } catch {
+        throw unavailable();
+      }
+    };
+
+    let user: string;
+    try {
+      user = await this.login(email, password);
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 401) {
+        await release();
+        throw error;
+      }
+      let failedCount: number;
+      try {
+        failedCount = Number(
+          await this.redis.eval(
+            `local n=tonumber(redis.call('GET',KEYS[1]) or '0')
+          if n>=50 then return 51 end
+          n=redis.call('INCR',KEYS[1])
+          if n==1 then redis.call('EXPIRE',KEYS[1],900) end
+          return n`,
+            1,
+            accountKey,
+          ),
+        );
+      } catch {
+        throw unavailable();
+      }
+      if (failedCount > 50) throw new HttpError(429, "Rate limit exceeded");
+      throw error;
+    }
+    // An account-wide failure count is intentionally not a hard denial for
+    // a correct password from a fresh source: that would recreate lockout.
+    await release();
+    return user;
+  }
   require = async (req: AuthedRequest, _res: Response, next: NextFunction) => {
     try {
       const token = req.cookies?.session;

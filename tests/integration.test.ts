@@ -507,7 +507,7 @@ test("H2: distributed login attempts and link creation cannot evade account/user
   const proxyDeps = { ...deps(), trustedProxyCidrs: ["loopback"] };
   const ctx = createApp(proxyDeps);
   const u = await signup(ctx.app);
-  for (let i = 1; i <= 10; i++)
+  for (let i = 1; i <= 50; i++)
     await u.agent
       .post("/api/login")
       .set(headers())
@@ -517,7 +517,7 @@ test("H2: distributed login attempts and link creation cannot evade account/user
   await u.agent
     .post("/api/login")
     .set(headers())
-    .set("X-Forwarded-For", "198.51.100.11")
+    .set("X-Forwarded-For", "198.51.100.51")
     .send({ email: u.email, password: "wrong-password" })
     .expect(429);
   for (let i = 1; i <= 40; i++)

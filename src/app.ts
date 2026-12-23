@@ -112,24 +112,18 @@ export function createApp(deps: {
       });
     },
   );
-  app.post(
-    "/api/login",
-    auth.originOnly,
-    auth.limit("login", 10, 900),
-    auth.limit("loginaccount", 10, 900, (req) =>
-      typeof req.body?.email === "string"
-        ? req.body.email.trim().toLowerCase().slice(0, 254)
-        : "invalid",
-    ),
-    async (req, res) => {
-      const { email, password } = credentials.parse(req.body);
-      const user = await auth.login(email, password);
-      res.json({
-        email,
-        csrf: await auth.session(user, res, req.cookies.session),
-      });
-    },
-  );
+  app.post("/api/login", auth.originOnly, async (req, res) => {
+    const { email, password } = credentials.parse(req.body);
+    const user = await auth.loginWithLimits(
+      email,
+      password,
+      req.ip ?? "unknown",
+    );
+    res.json({
+      email,
+      csrf: await auth.session(user, res, req.cookies.session),
+    });
+  });
   app.get("/api/me", auth.require, (req: AuthedRequest, res) =>
     res.json({ email: req.session!.email, csrf: req.session!.csrf }),
   );
