@@ -632,7 +632,7 @@ test("H5: stream storage is bounded and worker persists more than one 20-message
 
 test("R1: an authenticated continuation API response returns the authorized destination as JSON", async () => {
   const ctx = createApp(deps());
-  const { agent } = await newLink(ctx, "jsoncontinue");
+  const { agent, link } = await newLink(ctx, "jsoncontinue");
   const preview = await agent.get("/api/preview/jsoncontinue").expect(200);
   const token = preview.body.continue_token;
   const go = (value: string, site = "same-origin") =>
@@ -648,10 +648,26 @@ test("R1: an authenticated continuation API response returns the authorized dest
     .expect(200)
     .expect("Cache-Control", "no-store")
     .expect({ destination: "https://example.com/" });
-  const denied = await go(token + "invalid");
-  assert.ok(denied.status >= 400);
-  const cross = await go(token, "cross-site");
-  assert.ok(cross.status >= 400);
+  await go(token + "invalid").expect(409);
+  await go(token, "cross-site").expect(409);
+  await agent
+    .post("/go/jsoncontinue")
+    .set({ Origin: origin, Accept: "application/json" })
+    .send({ token })
+    .expect(409);
+  await db.query(
+    "UPDATE links SET state='SUSPICIOUS',revision=revision+1 WHERE id=$1",
+    [link.id],
+  );
+  await go(token).expect(409);
+  const current = (await agent.get("/api/preview/jsoncontinue").expect(200))
+    .body.continue_token;
+  await go(current).expect(200).expect({ destination: "https://example.com/" });
+  await db.query(
+    "UPDATE links SET state='BLOCKED',revision=revision+1 WHERE id=$1",
+    [link.id],
+  );
+  await go(current).expect(403);
 });
 
 test("R2: a remote attacker cannot lock a victim out after ten failed guesses", async () => {

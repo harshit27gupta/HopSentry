@@ -59,9 +59,14 @@ try {
   // request. The server rejects any absent/cross-site value; the outbound
   // signed JSON response below verifies the actual server-side acceptance.
   assert.equal(continuation.status(), 200);
-  assert.deepEqual(await continuation.json(), {
-    destination: "https://paypal-account.example.invalid/",
-  });
+  // The integration test asserts the exact response JSON. Chromium can
+  // discard its response body when location.assign commits the new document;
+  // here assert media type and the browser's exact outbound URL instead.
+  assert.match(continuation.headers()["content-type"], /^application\/json/);
+  assert.equal(
+    outboundRequest.url(),
+    "https://paypal-account.example.invalid/",
+  );
   // .invalid is deliberately non-resolving and Playwright may not intercept
   // redirected requests. Verify the browser actually issued an outbound GET;
   // a CSP-blocked submission/redirect is NOT success.
