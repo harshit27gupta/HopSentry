@@ -2,11 +2,15 @@ import { parentPort, workerData } from "node:worker_threads";
 import { load } from "cheerio";
 
 // No browser execution. A disposable worker isolates pathological parse time.
+export type IdentityControl = { label: string };
+export type IdentityPart =
+  | string
+  | { text: string; control: IdentityControl; artwork: boolean };
 export type PageFacts = {
   text: string;
-  identityText: string;
-  primaryText: string[];
-  identityHints: string[];
+  identityParts: IdentityPart[];
+  primaryText: IdentityPart[][];
+  identityHints: IdentityPart[];
   visibleTextLength: number;
   fields: string[];
   opaque: string[];
@@ -23,32 +27,24 @@ type Node = {
 function inspect(html: string): PageFacts {
   const $ = load(html);
   const roots = $.root().get() as Node[];
-  type TextGroup = { text: string[] };
-  type Label = TextGroup & { forId?: string };
-  type Button = { label: string; auth?: boolean };
-  type TextPart = string | { text: string; button: Button };
-  const partText = (part: TextPart) =>
+  type TextGroup = { text: IdentityPart[] };
+  type Label = { forId?: string; text: string[] };
+  const partText = (part: IdentityPart) =>
     typeof part === "string" ? part : part.text;
-  const authButton = (button: Button): boolean => {
-    if (button.auth === undefined) {
-      const label = button.label.trim();
-      button.auth =
-        /\b(?:sign[ -]?in|log[ -]?in|sign[ -]?up|register)\b/i.test(label) ||
-        /^continue(?:\s+with\b|\s*$)/i.test(label);
-    }
-    return button.auth;
-  };
-  // OAuth artwork remains in extracted AI input, but is not evidence of the
-  // page's own brand identity when it belongs to an authentication button.
-  const isAuthArtwork = (part: TextPart) =>
-    typeof part !== "string" && authButton(part.button);
+  function contextPart(
+    text: string,
+    control?: IdentityControl,
+    artwork = false,
+  ): IdentityPart {
+    return control ? { text, control, artwork } : text;
+  }
   type Frame = {
     node: Node;
     inBody: boolean;
     inSvg: boolean;
     label?: Label;
     primary?: TextGroup;
-    button?: Button;
+    control?: IdentityControl;
     exit?: boolean;
   };
   const stack: Frame[] = roots.map((node) => ({
@@ -62,9 +58,9 @@ function inspect(html: string): PageFacts {
     label?: Label;
     preceding: string;
   }[] = [];
-  const text: TextPart[] = [];
+  const text: IdentityPart[] = [];
   const primaryGroups: TextGroup[] = [];
-  const identityHints: TextPart[] = [];
+  const identityHints: IdentityPart[] = [];
   const fields = new Set<string>();
   const opaque = new Set<string>();
   const ignored = new Set(["style", "noscript"]);
@@ -105,7 +101,7 @@ function inspect(html: string): PageFacts {
     const { node } = frame;
     const name = node.name?.toLowerCase() ?? "";
     if (frame.exit) {
-      if (block.has(name)) text.push(" ");
+      if (block.has(name)) text.push(contextPart(" ", frame.control));
       continue;
     }
     if (++nodes > 60000) throw new Error("HTML node budget exceeded");
@@ -144,15 +140,15 @@ function inspect(html: string): PageFacts {
       attrs["http-equiv"]?.toLowerCase().trim() === "refresh"
     )
       opaque.add("Page uses a meta refresh that may change the destination.");
-    const button =
-      name === "button"
+    const control =
+      name === "button" || (name === "a" && "href" in attrs)
         ? {
             label: [attrs["aria-label"], attrs.title]
               .filter(Boolean)
               .join(" ")
               .slice(0, 512),
           }
-        : frame.button;
+        : frame.control;
     const label =
       name === "label"
         ? { forId: attrs.for, text: [] as string[] }
@@ -160,40 +156,34 @@ function inspect(html: string): PageFacts {
     if (name === "label" && label?.forId) labelsById.set(label.forId, label);
     const primary =
       !inSvg && (name === "h1" || name === "title")
-        ? { text: [] as string[] }
+        ? { text: [] as IdentityPart[] }
         : frame.primary;
     if (!inSvg && (name === "h1" || name === "title") && primary)
       primaryGroups.push(primary);
     if (!inSvg && node.type === "text") {
       const data = node.data ?? "";
-      text.push(data);
-      if (button && button.label.length < 512)
-        button.label = (button.label + " " + data).slice(0, 512);
+      text.push(contextPart(data, control));
+      if (control && control.label.length < 512)
+        control.label = (control.label + " " + data).slice(0, 512);
       if (inBody) {
         visibleTextLength += data.trim().length;
         if (data.trim())
           preceding = (preceding + " " + data.trim()).slice(-256);
       }
       label?.text.push(data);
-      primary?.text.push(data);
+      primary?.text.push(contextPart(data, control));
       if (data.trim().length <= 128 && data.trim())
-        identityHints.push(data.trim());
+        identityHints.push(contextPart(data.trim(), control));
     }
     // Include semantic attributes in matching, but never form values.
     if (!inSvg)
       for (const key of ["title", "alt", "placeholder", "aria-label"])
         if (attrs[key]) {
           const value = attrs[key];
-          const artwork = name === "img" && button;
-          text.push(
-            artwork
-              ? { text: " " + value + " ", button: artwork }
-              : " " + value + " ",
-          );
+          const artwork = name === "img";
+          text.push(contextPart(" " + value + " ", control, artwork));
           if (value.length <= 256)
-            identityHints.push(
-              artwork ? { text: value, button: artwork } : value,
-            );
+            identityHints.push(contextPart(value, control, artwork));
         }
     const editable =
       attrs.contenteditable !== undefined &&
@@ -209,12 +199,12 @@ function inspect(html: string): PageFacts {
       preceding = "";
     }
     if (block.has(name)) {
-      text.push(" ");
-      stack.push({ ...frame, exit: true });
+      text.push(contextPart(" ", control));
+      stack.push({ ...frame, control, exit: true });
     }
     const children = node.children ?? [];
     for (let i = children.length - 1; i >= 0; i--)
-      stack.push({ node: children[i], inBody, inSvg, label, primary, button });
+      stack.push({ node: children[i], inBody, inSvg, label, primary, control });
   }
 
   // Cap label text inspected per associated control and cache extraction.
@@ -257,16 +247,9 @@ function inspect(html: string): PageFacts {
     opaque.add("Too little static page text for a reliable assessment.");
   return {
     text: text.map(partText).join("").replace(/\s+/g, " "),
-    identityText: text
-      .map((part) => (isAuthArtwork(part) ? " " : partText(part)))
-      .join("")
-      .replace(/\s+/g, " "),
-    primaryText: primaryGroups.map((group) =>
-      group.text.join("").replace(/\s+/g, " ").trim(),
-    ),
-    identityHints: identityHints
-      .filter((part) => !isAuthArtwork(part))
-      .map(partText),
+    identityParts: text,
+    primaryText: primaryGroups.map((group) => group.text),
+    identityHints,
     fields: [...fields],
     opaque: [...opaque],
     visibleTextLength,

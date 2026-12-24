@@ -2,7 +2,11 @@ import { Worker } from "node:worker_threads";
 import { getDomain } from "tldts";
 import { isIP } from "node:net";
 import { domainToUnicode } from "node:url";
-import type { PageFacts } from "./parser-worker.js";
+import type {
+  IdentityControl,
+  IdentityPart,
+  PageFacts,
+} from "./parser-worker.js";
 import { z } from "zod";
 import {
   DemoFetcher,
@@ -64,15 +68,15 @@ const brandAliases: Record<string, readonly string[]> = {
 };
 const aliasesFor = (brand: string) => brandAliases[brand] ?? [brand];
 const brandPattern = (brand: string) => aliasesFor(brand).join("|");
+// Only providers known to offer a third-party sign-in flow. A brand
+// appearing in an ordinary paragraph/heading is never an OAuth exemption.
+const signInBrands = ["paypal", "google", "microsoft", "apple", "amazon"];
 const oauthPattern = new RegExp(
-  "\\b(?:sign[ -]?in|log[ -]?in|sign[ -]?up|register|continue)\\s+with\\s+(?:" +
-    Object.keys(brands).map(brandPattern).join("|") +
+  "\\b(?:sign[ -]?in|log[ -]?in|sign[ -]?up|register|continue)\\s+with\\s+(" +
+    signInBrands.join("|") +
     ")\\b",
   "g",
 );
-function withoutOAuth(text: string): string {
-  return normalizedText(text).replace(oauthPattern, " ");
-}
 const brandMatchers = new Map(
   Object.keys(brands).map((brand) => [
     brand,
@@ -257,16 +261,119 @@ const confusables: Record<string, string> = {
   κ: "k",
   ν: "v",
 };
-function normalizedText(text: string) {
+function normalizedText(text: string, invisibleReplacement: "" | " " = "") {
   return (
     text
+      // Check both joined and separated brand text. Strip/replace before and
+      // after NFKD because some fillers normalize into different codepoints.
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, invisibleReplacement)
       .normalize("NFKD")
       .toLowerCase()
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, invisibleReplacement)
       .replace(/\p{Mark}/gu, "")
-      // Strip invisible format characters (including soft hyphen) for matching.
-      .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
       .replace(/[^\x00-\x7F]/g, (char) => confusables[char] ?? char)
   );
+}
+
+function contextualIdentity(facts: PageFacts, sensitive: boolean) {
+  const ambiguousArtwork = new Set<string>();
+  const controlInfo = new WeakMap<
+    IdentityControl,
+    { auth: boolean; providers: Set<string> }
+  >();
+  const info = (control: IdentityControl) => {
+    const cached = controlInfo.get(control);
+    if (cached) return cached;
+    const labels = [
+      normalizedText(control.label),
+      normalizedText(control.label, " "),
+    ];
+    const providers = new Set(
+      labels.flatMap((label) =>
+        [...label.matchAll(oauthPattern)].map((match) => match[1]),
+      ),
+    );
+    const auth = labels.some(
+      (label) =>
+        /\b(?:sign[ -]?in|log[ -]?in|sign[ -]?up|register)\b/.test(
+          label.trim(),
+        ) || /^continue(?:\s+with\b|\s*$)/.test(label.trim()),
+    );
+    const result = { auth, providers };
+    controlInfo.set(control, result);
+    return result;
+  };
+  const artworkValues = new WeakMap<Exclude<IdentityPart, string>, string>();
+  const partValue = (part: IdentityPart): string => {
+    if (typeof part === "string") return part;
+    if (!part.artwork || !info(part.control).auth) return part.text;
+    const cached = artworkValues.get(part);
+    if (cached !== undefined) return cached;
+    const { providers } = info(part.control);
+    const forms = [normalizedText(part.text), normalizedText(part.text, " ")];
+    // A third-party logo alone is ambiguous, not proof of impersonation.
+    // Exempt it only when the control actually names that OAuth provider.
+    for (const brand of Object.keys(brands)) {
+      if (
+        forms.some((value) => mentionsBrand(value, brand)) &&
+        !providers.has(brand)
+      )
+        ambiguousArtwork.add(brand);
+    }
+    artworkValues.set(part, " ");
+    return " ";
+  };
+  function joinParts(parts: IdentityPart[], replacement: "" | " "): string {
+    let current: IdentityControl | undefined;
+    let buffer: string[] = [];
+    const result: string[] = [];
+    const flush = () => {
+      const text = normalizedText(buffer.join(""), replacement);
+      result.push(current ? text.replace(oauthPattern, " ") : text);
+      buffer = [];
+    };
+    for (const part of parts) {
+      const control = typeof part === "string" ? undefined : part.control;
+      if (control !== current && buffer.length) flush();
+      current = control;
+      buffer.push(partValue(part));
+    }
+    if (buffer.length) flush();
+    return result.join("");
+  }
+  // Fixed passes over bounded parser output; grouping preserves brand words
+  // split by markup. OAuth phrase removal is confined to actual controls.
+  const variants = (parts: IdentityPart[]) =>
+    [joinParts(parts, ""), joinParts(parts, " ")].join("\u0000");
+  const pageText = variants(facts.identityParts);
+  const primaryText = facts.primaryText.map(variants).join("\u0000");
+  const identityHints = new Set<string>();
+  if (sensitive) {
+    const seenOutside = new Set<string>();
+    const seenControls = new WeakMap<IdentityControl, Set<string>>();
+    for (const hint of facts.identityHints) {
+      const control = typeof hint === "string" ? undefined : hint.control;
+      const value = partValue(hint);
+      let seen = seenOutside;
+      if (control) {
+        seen = seenControls.get(control) ?? new Set<string>();
+        if (!seenControls.has(control)) seenControls.set(control, seen);
+      }
+      if (seen.has(value)) continue;
+      seen.add(value);
+      for (const replacement of ["", " "] as const) {
+        const normalized = normalizedText(value, replacement);
+        const cleaned = (
+          control ? normalized.replace(oauthPattern, " ") : normalized
+        ).trim();
+        // A provider name can occupy its own nested span in a valid button.
+        // Do not promote that isolated fragment to a page identity.
+        if (cleaned && (!control || !info(control).providers.has(cleaned)))
+          identityHints.add(cleaned);
+      }
+    }
+  }
+  return { pageText, primaryText, identityHints, ambiguousArtwork };
 }
 
 function normalizedLabel(label: string) {
@@ -288,7 +395,24 @@ const joinedRiskWords = [
   "update",
 ];
 
-function parsePage(html: string, finalUrl: string): Promise<PageFacts> {
+export function parseTimeoutMs(value?: string): number {
+  if (value === undefined) return 2000;
+  if (!/^\d+$/.test(value) || Number(value) < 1000 || Number(value) > 10000)
+    throw new Error(
+      "PARSE_TIMEOUT_MS must be an integer between 1000 and 10000",
+    );
+  return Number(value);
+}
+const FETCH_TIMEOUT_MS = 5000;
+const RDAP_TIMEOUT_MS = 5000;
+const AI_TIMEOUT_MS = 9000;
+class ParseDeadlineError extends Error {}
+
+function parsePage(
+  html: string,
+  finalUrl: string,
+  deadlineMs: number,
+): Promise<PageFacts> {
   return new Promise((resolve, reject) => {
     // Tests use source TypeScript; production uses the compiled JavaScript.
     const file = import.meta.url.endsWith(".ts")
@@ -307,14 +431,15 @@ function parsePage(html: string, finalUrl: string): Promise<PageFacts> {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      void worker.terminate().then(() => {
-        if (facts) resolve(facts);
-        else reject(error ?? new Error("Page parsing failed"));
-      }, reject);
+      // Termination begins immediately; do not consume the queue lease
+      // waiting for the teardown acknowledgement after the deadline.
+      void worker.terminate().catch(() => {});
+      if (facts) resolve(facts);
+      else reject(error ?? new Error("Page parsing failed"));
     };
     const timer = setTimeout(
-      () => finish(new Error("Page parsing deadline exceeded")),
-      2000,
+      () => finish(new ParseDeadlineError("Page parsing deadline exceeded")),
+      deadlineMs,
     );
     worker.once("message", (message: { facts?: PageFacts; error?: string }) =>
       finish(
@@ -332,7 +457,8 @@ export class Scanner {
     private readonly fetcher: PageFetcher,
     private readonly ai: AI,
     private readonly age: DomainAge = rdapAge,
-    private readonly timeout = 9000,
+    private readonly timeout = AI_TIMEOUT_MS,
+    private readonly parseDeadline = 2000,
   ) {}
   async scan(destination: string): Promise<ScanResult> {
     const reasons: Reason[] = [];
@@ -383,7 +509,7 @@ export class Scanner {
       const days =
         isIP(host) || simulated
           ? null
-          : await bounded(this.age(domain), 5000).catch(() => null);
+          : await bounded(this.age(domain), RDAP_TIMEOUT_MS).catch(() => null);
       if (days === null) informational("Domain registration age unknown.");
       else if (days < 30) hit(60, "RDAP registration age is under 30 days.");
       else informational("RDAP registration age is at least 30 days.");
@@ -409,7 +535,7 @@ export class Scanner {
     }
     let page;
     try {
-      page = await this.fetcher.fetch(destination);
+      page = await bounded(this.fetcher.fetch(destination), FETCH_TIMEOUT_MS);
     } catch (error) {
       if (error instanceof UnsafeUrl)
         return {
@@ -442,8 +568,21 @@ export class Scanner {
     const { host, domain } = final;
     let facts: PageFacts;
     try {
-      facts = await parsePage(page.html, page.finalUrl);
-    } catch {
+      facts = await parsePage(
+        page.html,
+        page.finalUrl,
+        Math.min(this.parseDeadline, 10000),
+      );
+    } catch (error) {
+      if (error instanceof ParseDeadlineError) {
+        informational(
+          "Page parsing deadline exceeded; deterministic domain warnings retained.",
+        );
+        return incomplete(
+          "Page parsing timed out; verification incomplete.",
+          page.finalUrl,
+        );
+      }
       // Parsing is bounded because hostile documents can consume CPU or memory.
       // A resource failure is not evidence of safety, even on a familiar host.
       hit(
@@ -453,17 +592,8 @@ export class Scanner {
       return incomplete("Page could not be fully inspected.", page.finalUrl);
     }
     const sensitive = facts.fields.length > 0;
-    const pageText = withoutOAuth(facts.identityText);
-    // A fixed number of passes over bounded parser output. Do not repeatedly
-    // normalize tens of thousands of hints for each brand on the main thread.
-    const primaryText = normalizedText(facts.primaryText.join("\u0000"));
-    const identityHints = sensitive
-      ? new Set(
-          [...new Set(facts.identityHints)].map((value) =>
-            withoutOAuth(value).trim(),
-          ),
-        )
-      : new Set<string>();
+    const { pageText, primaryText, identityHints, ambiguousArtwork } =
+      contextualIdentity(facts, sensitive);
     const hasUnverifiedPayment = facts.fields.some((field) =>
       ["card", "cvv", "pin"].includes(field),
     );
@@ -487,6 +617,14 @@ export class Scanner {
     let unverifiedBrandForm = false;
     for (const [brand, official] of Object.entries(brands)) {
       if (official.includes(domain)) continue;
+      if (ambiguousArtwork.has(brand)) {
+        informational(
+          "Ambiguous " +
+            brand +
+            " logo inside a login control; provider identity unverified.",
+        );
+        unverifiedBrandForm = true;
+      }
       const primaryIdentity = mentionsBrand(primaryText, brand);
       const domainIdentity = lookalikes.has(brand);
       const mentioned = mentionsBrand(pageText, brand);
@@ -567,7 +705,7 @@ export class Scanner {
           text: facts.text.slice(0, 12000),
           ruleResults: reasons,
         }),
-        this.timeout,
+        Math.min(this.timeout, AI_TIMEOUT_MS),
       );
       // Oversized legitimate prose is safely truncated; invalid types, risk
       // values or unexpected fields still fail strict validation.

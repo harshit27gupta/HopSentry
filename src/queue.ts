@@ -141,6 +141,7 @@ export class QueueWorker {
         [job.link_id, job.version],
       );
     }
+    return jobs.length;
   }
   // The stream is only a notification. Even if Redis is down or its
   // entire stream history is lost, a due SQL job can still be claimed.
@@ -153,6 +154,7 @@ export class QueueWorker {
       ORDER BY ready_at,link_id,version LIMIT 1`)
     ).rows[0];
     if (job) await this.scan(job.link_id, job.version);
+    return Boolean(job);
   }
   async scan(linkId: string, version: number) {
     const token = randomUUID();

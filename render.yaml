@@ -1,0 +1,48 @@
+# Review and apply manually from Render only after this PR is approved.
+services:
+  - type: web
+    name: hopsentry
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeployTrigger: "off"
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DEMO_MODE
+        value: "false"
+      - key: PARSE_TIMEOUT_MS
+        value: "8000"
+      - key: PG_CONNECTION_TIMEOUT_MS
+        value: "10000"
+      - key: SIGNUP_ENABLED
+        # Close public registration until the real proxy trust chain is verified.
+        value: "false"
+      - key: TRUST_PROXY_CIDRS
+        value: ""
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: PUBLIC_ORIGIN
+        fromService:
+          type: web
+          name: hopsentry
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: RATE_LIMIT_KEY
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: hopsentry-kv
+          property: connectionString
+  - type: keyvalue
+    name: hopsentry-kv
+    plan: free
+    region: singapore
+    ipAllowList: []
+    maxmemoryPolicy: noeviction

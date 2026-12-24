@@ -63,6 +63,8 @@ export function createApp(deps: {
   generateCode?: () => string;
   webDir?: string;
   trustedProxyCidrs?: string[];
+  signupEnabled?: boolean;
+  wakeScanWorker?: () => void;
 }) {
   const { db, redis, ai } = deps;
   const app = express();
@@ -95,6 +97,8 @@ export function createApp(deps: {
   app.get("/api/config", (_req, res) =>
     res.json({ demo: deps.demo, fakeAI: deps.fakeAI }),
   );
+  // External uptime checks can use this without touching the database or Redis.
+  app.get("/api/live", (_req, res) => res.json({ status: "ok" }));
   app.get("/health", async (_req, res) => {
     await db.query("SELECT 1");
     res.json({ status: "ok" });
@@ -102,6 +106,11 @@ export function createApp(deps: {
   app.post(
     "/api/signup",
     auth.originOnly,
+    (_req, _res, next) => {
+      if (deps.signupEnabled === false)
+        return next(new HttpError(403, "Signups are currently disabled"));
+      next();
+    },
     auth.limit("signup", 10, 900),
     async (req, res) => {
       const { email, password } = credentials.parse(req.body);
@@ -142,11 +151,13 @@ export function createApp(deps: {
     auth.limit("createuser", 40, 60, (req) => req.session!.user_id),
     async (req: AuthedRequest, res) => {
       const data = createLink.parse(req.body);
-      res
-        .status(201)
-        .json(
-          await store.create(req.session!.user_id, data.destination, data.code),
-        );
+      const link = await store.create(
+        req.session!.user_id,
+        data.destination,
+        data.code,
+      );
+      deps.wakeScanWorker?.();
+      res.status(201).json(link);
     },
   );
   app.post(
@@ -173,14 +184,15 @@ export function createApp(deps: {
     auth.require,
     auth.csrf,
     auth.limit("edituser", 20, 60, (req) => req.session!.user_id),
-    async (req: AuthedRequest, res) =>
-      res.json(
-        await store.update(
-          req.session!.user_id,
-          uuid.parse(req.params.id),
-          patchLink.parse(req.body),
-        ),
-      ),
+    async (req: AuthedRequest, res) => {
+      const link = await store.update(
+        req.session!.user_id,
+        uuid.parse(req.params.id),
+        patchLink.parse(req.body),
+      );
+      deps.wakeScanWorker?.();
+      res.json(link);
+    },
   );
   app.delete(
     "/api/links/:id",
