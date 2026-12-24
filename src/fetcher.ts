@@ -100,7 +100,7 @@ export const pinnedRequest: Transport = (url, address, signal, maxBytes) =>
         lookup: (_host, _options, cb) =>
           cb(null, address.address, address.family),
         headers: {
-          "User-Agent": "LinkGuard-Scanner/0.1",
+          "User-Agent": "HopSentry-Scanner/0.1",
           Accept: "text/html,application/json,text/plain",
           "Accept-Encoding": "identity",
         },

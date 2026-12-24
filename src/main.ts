@@ -17,12 +17,12 @@ const ai =
   process.env.GEMINI_API_KEY && !demo
     ? new GeminiAI(
         process.env.GEMINI_API_KEY,
-        process.env.GEMINI_MODEL ?? "gemini-2.5-flash",
+        process.env.GEMINI_MODEL ?? "gemini-3.5-flash-lite",
       )
     : new FakeAI();
 const origin = process.env.PUBLIC_ORIGIN ?? "http://localhost:8080";
 const key = process.env.RATE_LIMIT_KEY;
-if (!key || key.length < 32)
+if (!key || key.length < 32 || key.startsWith("replace-with-"))
   throw new Error("Set RATE_LIMIT_KEY to at least 32 random characters");
 const { app } = createApp({
   db,
@@ -34,6 +34,10 @@ const { app } = createApp({
   demo,
   fakeAI: ai instanceof FakeAI,
   webDir: "web-dist",
+  trustedProxyCidrs: (process.env.TRUST_PROXY_CIDRS ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean),
 });
 const worker = new QueueWorker(
   db,
@@ -46,11 +50,19 @@ async function work(kind: "scans" | "clicks") {
     try {
       await worker.init();
       if (kind === "scans") await worker.dispatch();
-      await worker.consume(streams[kind]);
+      const consumed = await worker.consume(streams[kind]);
+      if (kind === "clicks" && consumed > 0) continue;
       if (kind === "scans")
         await db.query("DELETE FROM sessions WHERE expires_at<=now()");
     } catch {
       /* Redis/DB recover; SQL outbox retains scans */
+    }
+    if (kind === "scans") {
+      try {
+        await worker.processDue();
+      } catch {
+        /* durable SQL recovery on next poll */
+      }
     }
     await new Promise((r) => setTimeout(r, 500));
   }
@@ -58,7 +70,7 @@ async function work(kind: "scans" | "clicks") {
 void work("scans");
 void work("clicks");
 const server = app.listen(Number(process.env.PORT ?? 8080), "0.0.0.0", () =>
-  console.log("LinkGuard listening"),
+  console.log("HopSentry listening"),
 );
 for (const signal of ["SIGINT", "SIGTERM"])
   process.on(signal, () => {

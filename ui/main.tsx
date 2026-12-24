@@ -9,6 +9,7 @@ type Link = {
   destination: string;
   enabled: boolean;
   version: number;
+  continue_token?: string | null;
   state: State;
   risk_score: number | null;
   reasons: { source: string; detail: string }[];
@@ -79,7 +80,7 @@ function Shell({
               ↗
             </span>
             <span>
-              LinkGuard
+              HopSentry
               <span className="block text-xs font-normal text-slate-400">
                 Verify before you visit
               </span>
@@ -116,6 +117,8 @@ function Shell({
 function Preview({ code, config }: { code: string; config: Config | null }) {
   const [link, setLink] = useState<Link | null>(null),
     [error, setError] = useState("");
+  const [continuing, setContinuing] = useState(false);
+  const [continueError, setContinueError] = useState("");
   useEffect(() => {
     let active = true;
     const refresh = () =>
@@ -139,6 +142,37 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
       clearInterval(timer);
     };
   }, [code]);
+  async function continueToDestination(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!link?.continue_token || link.state === "BLOCKED" || continuing) return;
+    setContinuing(true);
+    setContinueError("");
+    try {
+      const response = await fetch("/go/" + encodeURIComponent(link.code), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({ token: link.continue_token }),
+        redirect: "error",
+        cache: "no-store",
+      });
+      const data = await response.json();
+      if (!response.ok || typeof data.destination !== "string")
+        throw new Error(
+          data.error ?? "Could not continue. Review the latest warning.",
+        );
+      const target = new URL(data.destination);
+      if (!["http:", "https:"].includes(target.protocol))
+        throw new Error("Invalid destination");
+      window.location.assign(target.href);
+    } catch (e) {
+      setContinueError(e instanceof Error ? e.message : "Could not continue.");
+      setContinuing(false);
+    }
+  }
+
   return (
     <Shell config={config}>
       <div className="max-w-2xl mx-auto card p-8">
@@ -182,6 +216,12 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
             <p className="text-sm mt-2 text-slate-400">
               Risk score: {link.risk_score ?? "Not available"}
             </p>
+            <p className="text-xs text-slate-400 mt-2">
+              Last scanned:{" "}
+              {link.scanned_at
+                ? new Date(link.scanned_at).toLocaleString()
+                : "Not yet scanned"}
+            </p>
             <ul className="space-y-2 my-5">
               {link.reasons.map((reason, i) => (
                 <li
@@ -196,23 +236,35 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
               ))}
             </ul>
             <div className="flex flex-wrap gap-3">
-              {link.state !== "BLOCKED" && (
-                <a
-                  className="primary rounded-lg px-4 py-3 font-semibold"
-                  href={
-                    "/go/" +
-                    encodeURIComponent(link.code) +
-                    "?v=" +
-                    link.version
-                  }
+              {link.state !== "BLOCKED" && link.continue_token && (
+                <form
+                  method="post"
+                  action={"/go/" + encodeURIComponent(link.code)}
+                  onSubmit={continueToDestination}
                 >
-                  Continue to destination ↗
-                </a>
+                  <input
+                    type="hidden"
+                    name="token"
+                    value={link.continue_token}
+                  />
+                  <button
+                    type="submit"
+                    disabled={continuing}
+                    className="primary rounded-lg px-4 py-3 font-semibold"
+                  >
+                    {continuing ? "Continuing…" : "Continue to destination ↗"}
+                  </button>
+                </form>
               )}
               <a className="secondary rounded-lg px-4 py-3" href="/">
                 Leave this page
               </a>
             </div>
+            {continueError && (
+              <p role="alert" className="mt-3 text-rose-300">
+                {continueError}
+              </p>
+            )}
           </>
         )}
       </div>
@@ -381,6 +433,7 @@ function Dashboard({
     [editing, setEditing] = useState<Link | null>(null),
     [analytics, setAnalytics] = useState<Analytics | null>(null),
     [selected, setSelected] = useState<string>("");
+  const [copied, setCopied] = useState<string>("");
   const refresh = () =>
     api<Link[]>("/links")
       .then(setLinks)
@@ -552,6 +605,21 @@ function Dashboard({
               >
                 Preview
               </a>
+              <button
+                className="secondary"
+                onClick={() => {
+                  void navigator.clipboard
+                    .writeText(location.origin + "/" + l.code)
+                    .then(() => setCopied(l.id))
+                    .catch(() =>
+                      setError(
+                        "Copy unavailable; select the short URL instead.",
+                      ),
+                    );
+                }}
+              >
+                {copied === l.id ? "Copied!" : "Copy short link"}
+              </button>
               <button className="secondary" onClick={() => setEditing(l)}>
                 Edit
               </button>

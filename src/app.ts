@@ -2,7 +2,7 @@ import express from "express";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import path from "node:path";
 import type { Pool } from "pg";
@@ -13,6 +13,7 @@ import { parseDestination, UnsafeUrl } from "./fetcher.js";
 import { recordClick } from "./queue.js";
 import { bounded } from "./config.js";
 import { type AI } from "./scanner.js";
+import { continuationToken, validContinuation } from "./continuation.js";
 
 const credentials = z
   .object({
@@ -61,10 +62,14 @@ export function createApp(deps: {
   fakeAI: boolean;
   generateCode?: () => string;
   webDir?: string;
+  trustedProxyCidrs?: string[];
 }) {
   const { db, redis, ai } = deps;
   const app = express();
   app.disable("x-powered-by");
+  // No forwarded addresses are trusted unless the operator identifies the actual proxy peers.
+  if (deps.trustedProxyCidrs?.length)
+    app.set("trust proxy", deps.trustedProxyCidrs);
   app.use(
     helmet({
       crossOriginEmbedderPolicy: false,
@@ -101,27 +106,24 @@ export function createApp(deps: {
     async (req, res) => {
       const { email, password } = credentials.parse(req.body);
       const user = await auth.signup(email, password);
-      res
-        .status(201)
-        .json({
-          email,
-          csrf: await auth.session(user, res, req.cookies.session),
-        });
-    },
-  );
-  app.post(
-    "/api/login",
-    auth.originOnly,
-    auth.limit("login", 10, 900),
-    async (req, res) => {
-      const { email, password } = credentials.parse(req.body);
-      const user = await auth.login(email, password);
-      res.json({
+      res.status(201).json({
         email,
         csrf: await auth.session(user, res, req.cookies.session),
       });
     },
   );
+  app.post("/api/login", auth.originOnly, async (req, res) => {
+    const { email, password } = credentials.parse(req.body);
+    const user = await auth.loginWithLimits(
+      email,
+      password,
+      req.ip ?? "unknown",
+    );
+    res.json({
+      email,
+      csrf: await auth.session(user, res, req.cookies.session),
+    });
+  });
   app.get("/api/me", auth.require, (req: AuthedRequest, res) =>
     res.json({ email: req.session!.email, csrf: req.session!.csrf }),
   );
@@ -137,6 +139,7 @@ export function createApp(deps: {
     auth.require,
     auth.csrf,
     auth.limit("create", 40, 60),
+    auth.limit("createuser", 40, 60, (req) => req.session!.user_id),
     async (req: AuthedRequest, res) => {
       const data = createLink.parse(req.body);
       res
@@ -169,6 +172,7 @@ export function createApp(deps: {
     "/api/links/:id",
     auth.require,
     auth.csrf,
+    auth.limit("edituser", 20, 60, (req) => req.session!.user_id),
     async (req: AuthedRequest, res) =>
       res.json(
         await store.update(
@@ -198,12 +202,17 @@ export function createApp(deps: {
   app.get("/api/preview/:code", async (req, res) => {
     const l = await store.lookup(req.params.code);
     if (!l) throw new HttpError(404, "Link not found");
-    res.json(publicView(l));
+    res.json({
+      ...publicView(l),
+      continue_token:
+        l.state === "BLOCKED" ? null : continuationToken(deps.rateKey, l),
+    });
   });
   async function outbound(
     req: express.Request,
     res: express.Response,
     l: Link,
+    json = false,
   ) {
     let referrer = "direct";
     try {
@@ -223,33 +232,70 @@ export function createApp(deps: {
           ? "desktop"
           : "unknown";
     // Browser navigation is not a server fetch. Count actual outbound navigation only.
-    if (req.method === "GET") {
+    if (req.method === "GET" || req.method === "POST") {
       try {
         await bounded(
-          recordClick(db, redis, {
-            id: randomUUID(),
-            linkId: l.id,
-            time: new Date().toISOString(),
-            device,
-            referrer,
-          }),
+          recordClick(
+            db,
+            redis,
+            {
+              id: randomUUID(),
+              linkId: l.id,
+              time: new Date().toISOString(),
+              device,
+              referrer,
+            },
+            createHmac("sha256", deps.rateKey)
+              .update(req.ip ?? "unknown")
+              .digest("hex"),
+          ),
           1200,
         );
       } catch {
         /* redirect must survive analytics failures */
       }
     }
-    res.redirect(302, l.destination);
+    if (json) res.json({ destination: l.destination });
+    else res.redirect(302, l.destination);
   }
+  // A shared GET can never bypass the interstitial.
   app.get("/go/:code", async (req, res) => {
     const l = await store.lookup(req.params.code);
     if (!l) throw new HttpError(404, "Link not found");
     if (l.state === "BLOCKED")
       throw new HttpError(403, "Blocked link cannot be opened");
-    if (String(l.version) !== req.query.v)
-      return res.redirect(302, "/p/" + encodeURIComponent(l.code));
-    await outbound(req, res, l);
+    res.redirect(302, "/p/" + encodeURIComponent(l.code));
   });
+  app.post(
+    "/go/:code",
+    express.urlencoded({ extended: false, limit: "2kb" }),
+    async (req, res) => {
+      const l = await store.lookup(req.params.code);
+      if (!l) throw new HttpError(404, "Link not found");
+      if (l.state === "BLOCKED")
+        throw new HttpError(403, "Blocked link cannot be opened");
+      // JSON navigation avoids form-action restrictions on downstream
+      // redirects while preserving every server-side continuation check.
+      const json =
+        req
+          .get("accept")
+          ?.split(",")
+          .some((value) => value.trim() === "application/json") ?? false;
+      if (
+        req.get("sec-fetch-site") !== "same-origin" ||
+        req.get("origin") !== deps.origin ||
+        !validContinuation(deps.rateKey, l, req.body?.token)
+      ) {
+        if (json)
+          throw new HttpError(
+            409,
+            "Preview changed or expired. Review the current warning before continuing.",
+          );
+        return res.redirect(302, "/p/" + encodeURIComponent(l.code));
+      }
+      await outbound(req, res, l, json);
+    },
+  );
   if (deps.webDir) {
     const root = path.resolve(deps.webDir);
     app.use(
@@ -259,10 +305,16 @@ export function createApp(deps: {
         maxAge: "1y",
       }),
     );
-    for (const route of ["/", "/login", "/signup", "/dashboard", "/p/:code"])
+    for (const route of ["/", "/login", "/signup", "/dashboard"])
       app.get(route, (_req, res) =>
         res.sendFile(path.join(root, "index.html")),
       );
+    app.get("/p/:code", (_req, res) => {
+      // Keep Helmet's form-action 'self'. The UI performs a same-origin
+      // authorized POST, then initiates ordinary top-level navigation.
+      res.set("Referrer-Policy", "same-origin");
+      res.sendFile(path.join(root, "index.html"));
+    });
   }
   app.get("/:code", async (req, res) => {
     const l = await store.lookup(req.params.code);

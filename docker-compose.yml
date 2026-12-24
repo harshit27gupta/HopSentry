@@ -2,11 +2,11 @@ services:
   postgres:
     image: postgres:16.11-alpine
     environment:
-      POSTGRES_DB: linkguard
-      POSTGRES_USER: linkguard
+      POSTGRES_DB: hopsentry
+      POSTGRES_USER: hopsentry
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U linkguard -d linkguard"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U hopsentry -d hopsentry"]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -24,7 +24,7 @@ services:
     build: .
     env_file: .env
     environment:
-      DATABASE_URL: postgres://linkguard:${POSTGRES_PASSWORD}@postgres:5432/linkguard
+      DATABASE_URL: postgres://hopsentry:${POSTGRES_PASSWORD}@postgres:5432/hopsentry
       REDIS_URL: redis://redis:6379
     ports: ["127.0.0.1:8080:8080"]
     depends_on:

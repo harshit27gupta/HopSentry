@@ -71,6 +71,14 @@ export class LinkStore {
       const code = custom ?? this.generate();
       if (!validCode(code)) continue;
       const result = await transaction(this.db, async (db) => {
+        // Serialize quota checks for this owner even across app instances.
+        await db.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [owner]);
+        const count = await db.query<{ n: number }>(
+          "SELECT count(*)::int AS n FROM links WHERE owner_id=$1",
+          [owner],
+        );
+        if (count.rows[0].n >= 100)
+          throw new HttpError(409, "Link quota reached (100)");
         const r = await db.query<Link>(
           "INSERT INTO links(id,owner_id,code,destination) VALUES($1,$2,$3,$4) ON CONFLICT(code) DO NOTHING RETURNING *",
           [randomUUID(), owner, code, destination],
@@ -139,11 +147,17 @@ export class LinkStore {
           [id, url ?? old.destination, patch.enabled ?? old.enabled, changed],
         )
       ).rows[0];
-      if (changed)
+      if (changed) {
+        // A running older worker cannot finish once its fenced job row is removed.
+        await db.query(
+          "DELETE FROM scan_jobs WHERE link_id=$1 AND version<>$2",
+          [id, link.version],
+        );
         await db.query("INSERT INTO scan_jobs(link_id,version) VALUES($1,$2)", [
           id,
           link.version,
         ]);
+      }
       return { old, link };
     });
     await this.invalidate(result.old);
@@ -205,7 +219,7 @@ export class LinkStore {
           "link:" + link.id + ":" + link.revision,
           JSON.stringify(link),
           "EX",
-          120,
+          30,
         );
       } catch {
         /* optional cache */
@@ -217,7 +231,7 @@ export class LinkStore {
     await this.get(owner, id);
     // Recheck ownership in every aggregate, including concurrent delete.
     const day = await this.db.query(
-      "SELECT (clicked_at AT TIME ZONE 'UTC')::date AS day,count(*)::int AS count FROM clicks JOIN links ON links.id=clicks.link_id WHERE links.id=$1 AND links.owner_id=$2 GROUP BY day ORDER BY day",
+      "SELECT (created_at AT TIME ZONE 'UTC')::date AS day,count(*)::int AS count FROM clicks JOIN links ON links.id=clicks.link_id WHERE links.id=$1 AND links.owner_id=$2 GROUP BY day ORDER BY day",
       [id, owner],
     );
     const devices = await this.db.query(

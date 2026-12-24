@@ -30,18 +30,78 @@ try {
     .waitFor({ timeout: 30000 });
   await scam.getByRole("link", { name: "Preview" }).click();
   await page.getByRole("heading", { name: "Proceed with caution" }).waitFor();
-  await page.getByRole("link", { name: "Continue to destination" }).waitFor();
+  await page.getByRole("button", { name: "Continue to destination" }).waitFor();
   assert.ok(
     await page.getByText("SIMULATED demo page", { exact: false }).count(),
   );
   await page.screenshot({ path: "preview-evidence.png", fullPage: true });
-  await page.goto("http://localhost:8080/dashboard");
-  await page
+  // Never visit a real suspicious site; intercept the isolated fake fixture.
+  await page.route("https://paypal-account.example.invalid/**", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "text/plain",
+      body: "Isolated demo destination",
+    }),
+  );
+  const [, continuation, outboundRequest] = await Promise.all([
+    page.getByRole("button", { name: "Continue to destination" }).click(),
+    page.waitForResponse((response) =>
+      response.url().endsWith("/go/browser-scam"),
+    ),
+    page.waitForRequest(
+      (request) => request.url() === "https://paypal-account.example.invalid/",
+    ),
+  ]);
+  assert.equal(continuation.request().method(), "POST");
+  const continuationHeaders = await continuation.request().allHeaders();
+  assert.equal(continuationHeaders.origin, "http://localhost:8080");
+  // Chromium may add Fetch Metadata after Playwright observes the intercepted
+  // request. The server rejects any absent/cross-site value; the outbound
+  // signed JSON response below verifies the actual server-side acceptance.
+  assert.equal(continuation.status(), 200);
+  // The integration test asserts the exact response JSON. Chromium can
+  // discard its response body when location.assign commits the new document;
+  // here assert media type and the browser's exact outbound URL instead.
+  assert.match(continuation.headers()["content-type"], /^application\/json/);
+  assert.equal(
+    outboundRequest.url(),
+    "https://paypal-account.example.invalid/",
+  );
+  // .invalid is deliberately non-resolving and Playwright may not intercept
+  // redirected requests. Verify the browser actually issued an outbound GET;
+  // a CSP-blocked submission/redirect is NOT success.
+  assert.equal(outboundRequest.method(), "GET");
+  assert.equal(outboundRequest.redirectedFrom(), null);
+  assert.equal(outboundRequest.isNavigationRequest(), true);
+  const outboundResponse = await outboundRequest.response();
+  if (!outboundResponse) {
+    const reason = outboundRequest.failure()?.errorText ?? "";
+    assert.match(
+      reason,
+      /ERR_NAME_NOT_RESOLVED|ERR_TUNNEL_CONNECTION_FAILED|ERR_CONNECTION_REFUSED/,
+    );
+    console.log(
+      "PASS: warning continuation followed to intentionally non-resolving demo domain:",
+      reason,
+    );
+  } else {
+    assert.equal(outboundResponse.status(), 200);
+    console.log(
+      "PASS: warning continuation followed to intercepted demo content",
+    );
+  }
+
+  // The synthetic external domain may still be committing its error page.
+  // Reopen the dashboard in a fresh tab with the same authenticated context.
+  const dashboardPage = await context.newPage();
+  dashboardPage.on("pageerror", (error) => errors.push(error.message));
+  await dashboardPage.goto("http://localhost:8080/dashboard");
+  await dashboardPage
     .locator("article")
     .filter({ hasText: "browser-safe" })
     .getByRole("button", { name: "Disable", exact: true })
     .click();
-  await page
+  await dashboardPage
     .locator("article")
     .filter({ hasText: "browser-safe" })
     .getByText("Disabled", { exact: true })
@@ -51,7 +111,10 @@ try {
     { maxRedirects: 0 },
   );
   assert.equal(direct.status(), 404);
-  await page.screenshot({ path: "dashboard-evidence.png", fullPage: true });
+  await dashboardPage.screenshot({
+    path: "dashboard-evidence.png",
+    fullPage: true,
+  });
   assert.deepEqual(errors, []);
   console.log(
     "PASS: real browser signup, two real queued scans of demo fixtures, preview warning, disable + 404",
