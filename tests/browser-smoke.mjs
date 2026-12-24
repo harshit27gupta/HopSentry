@@ -148,6 +148,17 @@ try {
   await safeCard.getByRole("button", { name: "Copy short link", exact: true }).click();
   await safeCard.getByRole("button", { name: "Copied!", exact: true }).waitFor();
   assert.equal(await dashboardPage.evaluate(() => navigator.clipboard.readText()), "http://localhost:8080/browser-safe");
+  await safeCard.getByRole("button", { name: "Copy short link", exact: true }).waitFor({ timeout: 4000 });
+  // Copying again during the confirmation must renew its timer, not allow the
+  // first timeout to clear a more recent successful copy.
+  await safeCard.getByRole("button", { name: "Copy short link", exact: true }).click();
+  const copyConfirmation = safeCard.getByRole("button", { name: "Copied!", exact: true });
+  await copyConfirmation.waitFor();
+  await dashboardPage.waitForTimeout(1200);
+  await copyConfirmation.click();
+  await dashboardPage.waitForTimeout(1100);
+  assert.equal(await copyConfirmation.count(), 1, "recent copy remains confirmed after the previous timer would have elapsed");
+  await safeCard.getByRole("button", { name: "Copy short link", exact: true }).waitFor({ timeout: 4000 });
   await safeCard.getByRole("button", { name: "Enable", exact: true }).click();
   await safeCard.getByRole("button", { name: "Disable", exact: true }).waitFor();
   const enabled = await context.request.get("http://localhost:8080/browser-safe", { maxRedirects: 0 });
@@ -213,6 +224,19 @@ try {
   await dashboardPage.reload();
   await suggestedCard.getByText("SAFE", { exact: true }).waitFor();
   console.log("PASS: dashboard clipboard, enable, edit/cancel/rescan, delete/cancel, suggest, preview/leave, logout/login and session restore");
+  // The real API fallback is tested with PostgreSQL and a failing provider.
+  // Here isolate the browser's handling of that response contract.
+  await dashboardPage.route("**/api/suggest", (route) => route.fulfill({
+    status: 200,
+    contentType: "application/json",
+    body: JSON.stringify({ code: "example-fallback", source: "fallback" }),
+  }));
+  await dashboardPage.getByLabel("Destination URL").fill("https://example.com/");
+  await dashboardPage.getByRole("button", { name: "Suggest code with AI" }).click();
+  await dashboardPage.waitForFunction(() => document.querySelector("#code").value === "example-fallback");
+  await dashboardPage.getByText("AI unavailable. Suggested from hostname instead.", { exact: true }).waitFor({ timeout: 4000 });
+  await dashboardPage.unroute("**/api/suggest");
+  console.log("PASS: fallback suggestion is visibly labeled as non-AI");
   assert.deepEqual(errors, []);
   console.log(
     "PASS: real browser signup, two real queued scans of demo fixtures, preview warning, disable + 404",
