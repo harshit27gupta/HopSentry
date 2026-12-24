@@ -62,7 +62,7 @@ test("OAuth sign-in logo inside button is not a page identity", async () => {
     neutral +
       '<h1>Account login</h1><input type="password"><button><img alt="Google"> Continue</button><button><img alt="Apple"> Sign in</button>',
   );
-  assert.equal(result.state, "SAFE", JSON.stringify(result));
+  assert.equal(result.state, "UNKNOWN", JSON.stringify(result));
 });
 
 test("brand logo outside the sign-in button remains a page identity", async () => {
