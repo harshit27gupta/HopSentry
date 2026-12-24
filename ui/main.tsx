@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles.css";
 
@@ -119,6 +119,8 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
     [error, setError] = useState("");
   const [continuing, setContinuing] = useState(false);
   const [continueError, setContinueError] = useState("");
+  const continuationInFlight = useRef(false);
+  const resetTimer = useRef<number | null>(null);
   useEffect(() => {
     let active = true;
     const refresh = () =>
@@ -140,11 +142,17 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
     return () => {
       active = false;
       clearInterval(timer);
+      if (resetTimer.current !== null) window.clearTimeout(resetTimer.current);
     };
   }, [code]);
   async function continueToDestination(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!link?.continue_token || link.state === "BLOCKED" || continuing) return;
+    if (
+      !link?.continue_token ||
+      link.state === "BLOCKED" ||
+      continuationInFlight.current
+    ) return;
+    continuationInFlight.current = true;
     setContinuing(true);
     setContinueError("");
     try {
@@ -167,7 +175,14 @@ function Preview({ code, config }: { code: string; config: Config | null }) {
       if (!["http:", "https:"].includes(target.protocol))
         throw new Error("Invalid destination");
       window.location.assign(target.href);
+      // A 204 or attachment download leaves the current page mounted.
+      resetTimer.current = window.setTimeout(() => {
+        resetTimer.current = null;
+        continuationInFlight.current = false;
+        setContinuing(false);
+      }, 5000);
     } catch (e) {
+      continuationInFlight.current = false;
       setContinueError(e instanceof Error ? e.message : "Could not continue.");
       setContinuing(false);
     }
