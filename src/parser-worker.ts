@@ -2,7 +2,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { load } from "cheerio";
 
 // No browser execution. A disposable worker isolates pathological parse time.
-export type IdentityControl = { label: string };
+export type IdentityControl = { label: string; visibleLabel: string };
 export type IdentityPart =
   | string
   | { text: string; control: IdentityControl; artwork: boolean };
@@ -143,6 +143,7 @@ function inspect(html: string): PageFacts {
     const control =
       name === "button" || (name === "a" && "href" in attrs)
         ? {
+            visibleLabel: "",
             label: [attrs["aria-label"], attrs.title]
               .filter(Boolean)
               .join(" ")
@@ -163,8 +164,12 @@ function inspect(html: string): PageFacts {
     if (!inSvg && node.type === "text") {
       const data = node.data ?? "";
       text.push(contextPart(data, control));
-      if (control && control.label.length < 512)
-        control.label = (control.label + " " + data).slice(0, 512);
+      if (control) {
+        if (control.label.length < 512)
+          control.label = (control.label + " " + data).slice(0, 512);
+        if (control.visibleLabel.length < 512)
+          control.visibleLabel = (control.visibleLabel + data).slice(0, 512);
+      }
       if (inBody) {
         visibleTextLength += data.trim().length;
         if (data.trim())
