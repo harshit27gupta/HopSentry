@@ -1,34 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import type { Pool, PoolClient } from "pg";
-import * as config from "../src/config.js";
-
-type Settings = {
-  production: boolean;
-  demo: boolean;
-  origin: string;
-  signupEnabled: boolean;
-  connectionTimeoutMillis: number;
-  trustedProxyCidrs: string[];
-};
-type RetryOptions = {
-  deadlineMs?: number;
-  initialDelayMs?: number;
-  maxDelayMs?: number;
-  now?: () => number;
-  sleep?: (ms: number) => Promise<void>;
-  onRetry?: () => void;
-};
-// These contract tests intentionally compile before the new config exports exist.
-const { parseRuntimeConfig, makePool, retryStartupMigration } =
-  config as unknown as {
-    parseRuntimeConfig(env?: NodeJS.ProcessEnv): Settings;
-    makePool(url: string, connectionTimeoutMillis?: number): Pool;
-    retryStartupMigration(
-      task: () => Promise<void>,
-      options?: RetryOptions,
-    ): Promise<void>;
-  };
+import type { PoolClient } from "pg";
+import {
+  makePool,
+  parseRuntimeConfig,
+  retryStartupMigration,
+} from "../src/config.js";
 
 test("local demo remains compatible with the production Docker image", () => {
   assert.deepEqual(
