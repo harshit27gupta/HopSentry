@@ -96,6 +96,33 @@ try {
   const dashboardPage = await context.newPage();
   dashboardPage.on("pageerror", (error) => errors.push(error.message));
   await dashboardPage.goto("http://localhost:8080/dashboard");
+  // A real outbound Continue request should eventually appear in analytics.
+  const scamCard = dashboardPage
+    .locator("article")
+    .filter({ hasText: "browser-scam" });
+  const deadline = Date.now() + 30000;
+  let count = 0;
+  do {
+    const [response] = await Promise.all([
+      dashboardPage.waitForResponse((res) => res.url().endsWith("/analytics")),
+      scamCard.getByRole("button", { name: "Analytics", exact: true }).click(),
+    ]);
+    assert.equal(
+      response.status(),
+      200,
+      "owner analytics must load successfully",
+    );
+    const data = await response.json();
+    count = data.days.reduce((sum, day) => sum + day.count, 0);
+    if (count) break;
+    await dashboardPage.waitForTimeout(500);
+  } while (Date.now() < deadline);
+  assert.equal(count, 1, "exactly one outbound navigation must be counted");
+  const clicksPanel = scamCard
+    .locator("section .card")
+    .filter({ hasText: "Outbound clicks" });
+  await clicksPanel.getByText("1", { exact: true }).first().waitFor();
+  console.log("PASS: browser analytics shows one recorded outbound click");
   await dashboardPage
     .locator("article")
     .filter({ hasText: "browser-safe" })
@@ -115,6 +142,77 @@ try {
     path: "dashboard-evidence.png",
     fullPage: true,
   });
+  // Exercise every remaining dashboard control through the real browser.
+  const safeCard = dashboardPage.locator("article").filter({ hasText: "browser-safe" });
+  await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://localhost:8080" });
+  await safeCard.getByRole("button", { name: "Copy short link", exact: true }).click();
+  await safeCard.getByRole("button", { name: "Copied!", exact: true }).waitFor();
+  assert.equal(await dashboardPage.evaluate(() => navigator.clipboard.readText()), "http://localhost:8080/browser-safe");
+  await safeCard.getByRole("button", { name: "Enable", exact: true }).click();
+  await safeCard.getByRole("button", { name: "Disable", exact: true }).waitFor();
+  const enabled = await context.request.get("http://localhost:8080/browser-safe", { maxRedirects: 0 });
+  assert.equal(enabled.status(), 302);
+  assert.equal(enabled.headers().location, "https://example.com/");
+  await safeCard.getByRole("button", { name: "Edit", exact: true }).click();
+  await safeCard.getByLabel("New destination").fill("https://paypal-account.example.invalid/");
+  await safeCard.getByRole("button", { name: "Cancel", exact: true }).click();
+  assert.equal(await safeCard.getByLabel("New destination").count(), 0);
+  assert.ok(await safeCard.getByText("https://example.com/", { exact: true }).count());
+  await safeCard.getByRole("button", { name: "Edit", exact: true }).click();
+  await safeCard.getByLabel("New destination").fill("https://paypal-account.example.invalid/");
+  const [editResponse] = await Promise.all([
+    dashboardPage.waitForResponse((res) => res.request().method() === "PATCH" && res.url().includes("/api/links/")),
+    safeCard.getByRole("button", { name: "Save and rescan", exact: true }).click(),
+  ]);
+  assert.equal(editResponse.status(), 200);
+  const editResult = await editResponse.json();
+  assert.equal(editResult.state, "PENDING");
+  assert.equal(editResult.version, 2);
+  await safeCard.getByText("SUSPICIOUS", { exact: true }).waitFor({ timeout: 30000 });
+  await safeCard.getByText("version 2", { exact: false }).waitFor();
+  dashboardPage.once("dialog", (dialog) => dialog.dismiss());
+  await safeCard.getByRole("button", { name: "Delete", exact: true }).click();
+  await safeCard.getByRole("button", { name: "Delete", exact: true }).waitFor();
+  dashboardPage.once("dialog", (dialog) => dialog.accept());
+  const [deleteResponse] = await Promise.all([
+    dashboardPage.waitForResponse((res) => res.request().method() === "DELETE" && res.url().includes("/api/links/")),
+    safeCard.getByRole("button", { name: "Delete", exact: true }).click(),
+  ]);
+  assert.equal(deleteResponse.status(), 204);
+  await safeCard.waitFor({ state: "detached" });
+  assert.equal((await context.request.get("http://localhost:8080/browser-safe", { maxRedirects: 0 })).status(), 404);
+  await dashboardPage.getByRole("button", { name: "Safe demo URL" }).click();
+  const [suggestResponse] = await Promise.all([
+    dashboardPage.waitForResponse((res) => res.url().endsWith("/api/suggest")),
+    dashboardPage.getByRole("button", { name: "Suggest code with AI" }).click(),
+  ]);
+  assert.equal(suggestResponse.status(), 200);
+  await dashboardPage.waitForFunction(() => document.querySelector("#code").value === "example-link");
+  await dashboardPage.getByRole("button", { name: "Shorten link" }).click();
+  const suggestedCard = dashboardPage.locator("article").filter({ hasText: "example-link" });
+  await suggestedCard.getByText("SAFE", { exact: true }).waitFor({ timeout: 30000 });
+  await suggestedCard.getByRole("link", { name: "Preview", exact: true }).click();
+  await dashboardPage.getByRole("heading", { name: "No known warning indicators" }).waitFor();
+  await dashboardPage.getByRole("link", { name: "Leave this page" }).click();
+  await dashboardPage.getByRole("heading", { name: "Your links" }).waitFor();
+  const email = await dashboardPage.locator("header span").filter({ hasText: /^browser-\d+@example\.com$/ }).innerText();
+  const [logoutResponse] = await Promise.all([
+    dashboardPage.waitForResponse((res) => res.url().endsWith("/api/logout")),
+    dashboardPage.getByRole("button", { name: "Log out", exact: true }).click(),
+  ]);
+  assert.equal(logoutResponse.status(), 204);
+  await dashboardPage.getByRole("heading", { name: "Welcome back" }).waitFor();
+  assert.equal((await context.request.get("http://localhost:8080/api/me")).status(), 401);
+  await dashboardPage.getByRole("button", { name: "New here? Sign up" }).click();
+  await dashboardPage.getByRole("button", { name: "Already registered? Log in" }).click();
+  await dashboardPage.getByLabel("Email address").fill(email);
+  await dashboardPage.getByLabel("Password (at least 10 characters)").fill("browser-smoke-password");
+  await dashboardPage.getByRole("button", { name: "Log in", exact: true }).click();
+  await dashboardPage.getByRole("heading", { name: "Your links" }).waitFor();
+  await suggestedCard.getByText("SAFE", { exact: true }).waitFor();
+  await dashboardPage.reload();
+  await suggestedCard.getByText("SAFE", { exact: true }).waitFor();
+  console.log("PASS: dashboard clipboard, enable, edit/cancel/rescan, delete/cancel, suggest, preview/leave, logout/login and session restore");
   assert.deepEqual(errors, []);
   console.log(
     "PASS: real browser signup, two real queued scans of demo fixtures, preview warning, disable + 404",
