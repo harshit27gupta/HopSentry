@@ -277,9 +277,10 @@ function normalizedText(text: string, invisibleReplacement: "" | " " = "") {
 
 function contextualIdentity(facts: PageFacts, sensitive: boolean) {
   const ambiguousArtwork = new Set<string>();
+  const ambiguousControls = new Set<string>();
   const controlInfo = new WeakMap<
     IdentityControl,
-    { auth: boolean; providers: Set<string> }
+    { auth: boolean; providers: Set<string>; bareProvider?: string }
   >();
   const info = (control: IdentityControl) => {
     const cached = controlInfo.get(control);
@@ -299,18 +300,50 @@ function contextualIdentity(facts: PageFacts, sensitive: boolean) {
           label.trim(),
         ) || /^continue(?:\s+with\b|\s*$)/.test(label.trim()),
     );
-    const result = { auth, providers };
+    // A supported provider name can be the whole visible label of a
+    // third-party sign-in control. It is ambiguous without an explicit
+    // sign-in phrase, not independent page identity.
+    const visibleLabels = [
+      normalizedText(control.visibleLabel).trim(),
+      normalizedText(control.visibleLabel, " ").trim(),
+    ];
+    const bareProvider =
+      control.visibleLabel.length < 512
+        ? signInBrands.find((brand) => visibleLabels.includes(brand))
+        : undefined;
+    if (bareProvider) ambiguousControls.add(bareProvider);
+    const result = { auth, providers, bareProvider };
     controlInfo.set(control, result);
     return result;
   };
   const artworkValues = new WeakMap<Exclude<IdentityPart, string>, string>();
   const partValue = (part: IdentityPart): string => {
     if (typeof part === "string") return part;
-    if (!part.artwork || !info(part.control).auth) return part.text;
+    const { auth, bareProvider } = info(part.control);
+    if (!bareProvider && (!part.artwork || !auth)) return part.text;
+    const forms = [normalizedText(part.text), normalizedText(part.text, " ")];
+    if (!part.artwork) {
+      if (bareProvider && forms.some((form) => form.trim() === bareProvider))
+        return " ";
+      return part.text;
+    }
+    if (!auth) {
+      // A matching logo beside the bare provider name is still only a
+      // control label. Do not hide unrelated brand artwork.
+      if (
+        bareProvider &&
+        forms.some((form) => mentionsBrand(form, bareProvider)) &&
+        !Object.keys(brands).some(
+          (brand) =>
+            brand !== bareProvider && forms.some((form) => mentionsBrand(form, brand)),
+        )
+      )
+        return " ";
+      return part.text;
+    }
     const cached = artworkValues.get(part);
     if (cached !== undefined) return cached;
     const { providers } = info(part.control);
-    const forms = [normalizedText(part.text), normalizedText(part.text, " ")];
     // A third-party logo alone is ambiguous, not proof of impersonation.
     // Exempt it only when the control actually names that OAuth provider.
     for (const brand of Object.keys(brands)) {
@@ -329,7 +362,11 @@ function contextualIdentity(facts: PageFacts, sensitive: boolean) {
     const result: string[] = [];
     const flush = () => {
       const text = normalizedText(buffer.join(""), replacement);
-      result.push(current ? text.replace(oauthPattern, " ") : text);
+      const bareProvider = current && info(current).bareProvider;
+      if (bareProvider && text.trim() === bareProvider)
+        result.push(" ");
+      else
+        result.push(current ? text.replace(oauthPattern, " ") : text);
       buffer = [];
     };
     for (const part of parts) {
@@ -346,6 +383,25 @@ function contextualIdentity(facts: PageFacts, sensitive: boolean) {
   const variants = (parts: IdentityPart[]) =>
     [joinParts(parts, ""), joinParts(parts, " ")].join("\u0000");
   const pageText = variants(facts.identityParts);
+  // An entire heading that consists of an OAuth control does not supply
+  // independent page identity or enough evidence to establish safety.
+  // Ordinary heading text outside the control is still inspected below.
+  for (const group of facts.primaryText) {
+    const meaningful = group.filter((part) =>
+      (typeof part === "string" ? part : part.text).trim(),
+    );
+    const first = meaningful[0];
+    if (!first || typeof first === "string") continue;
+    const control = first.control;
+    if (
+      meaningful.every(
+        (part) => typeof part !== "string" && part.control === control,
+      )
+    ) {
+      for (const provider of info(control).providers)
+        ambiguousControls.add(provider);
+    }
+  }
   const primaryText = facts.primaryText.map(variants).join("\u0000");
   const identityHints = new Set<string>();
   if (sensitive) {
@@ -373,7 +429,7 @@ function contextualIdentity(facts: PageFacts, sensitive: boolean) {
       }
     }
   }
-  return { pageText, primaryText, identityHints, ambiguousArtwork };
+  return { pageText, primaryText, identityHints, ambiguousArtwork, ambiguousControls };
 }
 
 function normalizedLabel(label: string) {
@@ -592,7 +648,7 @@ export class Scanner {
       return incomplete("Page could not be fully inspected.", page.finalUrl);
     }
     const sensitive = facts.fields.length > 0;
-    const { pageText, primaryText, identityHints, ambiguousArtwork } =
+    const { pageText, primaryText, identityHints, ambiguousArtwork, ambiguousControls } =
       contextualIdentity(facts, sensitive);
     const hasUnverifiedPayment = facts.fields.some((field) =>
       ["card", "cvv", "pin"].includes(field),
@@ -617,6 +673,12 @@ export class Scanner {
     let unverifiedBrandForm = false;
     for (const [brand, official] of Object.entries(brands)) {
       if (official.includes(domain)) continue;
+      if (sensitive && ambiguousControls.has(brand)) {
+        informational(
+          "Unverified " + brand + " sign-in control on an unrelated domain.",
+        );
+        unverifiedBrandForm = true;
+      }
       if (ambiguousArtwork.has(brand)) {
         informational(
           "Ambiguous " +
