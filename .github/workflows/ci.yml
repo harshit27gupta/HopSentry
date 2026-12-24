@@ -54,6 +54,8 @@ jobs:
       - run: node tests/browser-smoke.mjs
       - name: Chromium cross-origin Continue regression
         run: node tests/browser-cross-origin.mjs
+      - name: Chromium Continue reset after 204 and download
+        run: node tests/browser-continue-reset.mjs
       - uses: actions/upload-artifact@v4
         if: always()
         with:

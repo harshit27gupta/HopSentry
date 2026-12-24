@@ -34,9 +34,17 @@ const brands: Record<string, readonly string[]> = {
     "google.fr",
     "google.co.jp",
     "googleblog.com",
+    "google.es",
+    "google.com.br",
   ],
-  microsoft: ["microsoft.com", "microsoftonline.com", "live.com", "office.com"],
-  apple: ["apple.com", "icloud.com"],
+  microsoft: [
+    "microsoft.com",
+    "microsoftonline.com",
+    "live.com",
+    "office.com",
+    "microsoft.net",
+  ],
+  apple: ["apple.com", "icloud.com", "apple.co"],
   amazon: [
     "amazon.com",
     "amazon.in",
@@ -45,6 +53,8 @@ const brands: Record<string, readonly string[]> = {
     "amazon.ca",
     "amazon.com.au",
     "amazon.fr",
+    "amazon.es",
+    "amazon.co.jp",
   ],
   netflix: ["netflix.com"],
   sbi: ["sbi.co.in", "onlinesbi.sbi", "sbi.bank.in", "sbicard.com"],
@@ -55,7 +65,7 @@ const brandAliases: Record<string, readonly string[]> = {
 const aliasesFor = (brand: string) => brandAliases[brand] ?? [brand];
 const brandPattern = (brand: string) => aliasesFor(brand).join("|");
 const oauthPattern = new RegExp(
-  "\\b(?:sign[ -]?in|log[ -]?in|continue)\\s+with\\s+(?:" +
+  "\\b(?:sign[ -]?in|log[ -]?in|sign[ -]?up|register|continue)\\s+with\\s+(?:" +
     Object.keys(brands).map(brandPattern).join("|") +
     ")\\b",
   "g",
@@ -248,16 +258,35 @@ const confusables: Record<string, string> = {
   ν: "v",
 };
 function normalizedText(text: string) {
-  return text
-    .normalize("NFKD")
-    .toLowerCase()
-    .replace(/\p{Mark}/gu, "")
-    .replace(/[^\x00-\x7F]/g, (char) => confusables[char] ?? char);
+  return (
+    text
+      .normalize("NFKD")
+      .toLowerCase()
+      .replace(/\p{Mark}/gu, "")
+      // Strip invisible format characters (including soft hyphen) for matching.
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, "")
+      .replace(/[^\x00-\x7F]/g, (char) => confusables[char] ?? char)
+  );
 }
 
 function normalizedLabel(label: string) {
-  return normalizedText(domainToUnicode(label));
+  return normalizedText(domainToUnicode(label))
+    .replace(/0/g, "o")
+    .replace(/1/g, "l");
 }
+
+// Exact joined brand + common authentication/risk terms, not arbitrary
+// substring matching: pineapple and unrelated brand-bearing words stay clear.
+const joinedRiskWords = [
+  "login",
+  "signin",
+  "secure",
+  "verify",
+  "account",
+  "support",
+  "kyc",
+  "update",
+];
 
 function parsePage(html: string, finalUrl: string): Promise<PageFacts> {
   return new Promise((resolve, reject) => {
@@ -332,6 +361,10 @@ export class Scanner {
         if (official.includes(domain)) continue;
         if (
           (brand.length >= 4 && distance(registrant, brand) === 1) ||
+          joinedRiskWords.some(
+            (word) =>
+              registrant === brand + word || registrant === word + brand,
+          ) ||
           labels.some(
             (label) => label === brand || label.split("-").includes(brand),
           )
@@ -420,7 +453,7 @@ export class Scanner {
       return incomplete("Page could not be fully inspected.", page.finalUrl);
     }
     const sensitive = facts.fields.length > 0;
-    const pageText = withoutOAuth(facts.text);
+    const pageText = withoutOAuth(facts.identityText);
     // A fixed number of passes over bounded parser output. Do not repeatedly
     // normalize tens of thousands of hints for each brand on the main thread.
     const primaryText = normalizedText(facts.primaryText.join("\u0000"));

@@ -4,6 +4,7 @@ import { load } from "cheerio";
 // No browser execution. A disposable worker isolates pathological parse time.
 export type PageFacts = {
   text: string;
+  identityText: string;
   primaryText: string[];
   identityHints: string[];
   visibleTextLength: number;
@@ -24,12 +25,30 @@ function inspect(html: string): PageFacts {
   const roots = $.root().get() as Node[];
   type TextGroup = { text: string[] };
   type Label = TextGroup & { forId?: string };
+  type Button = { label: string; auth?: boolean };
+  type TextPart = string | { text: string; button: Button };
+  const partText = (part: TextPart) =>
+    typeof part === "string" ? part : part.text;
+  const authButton = (button: Button): boolean => {
+    if (button.auth === undefined) {
+      const label = button.label.trim();
+      button.auth =
+        /\b(?:sign[ -]?in|log[ -]?in|sign[ -]?up|register)\b/i.test(label) ||
+        /^continue(?:\s+with\b|\s*$)/i.test(label);
+    }
+    return button.auth;
+  };
+  // OAuth artwork remains in extracted AI input, but is not evidence of the
+  // page's own brand identity when it belongs to an authentication button.
+  const isAuthArtwork = (part: TextPart) =>
+    typeof part !== "string" && authButton(part.button);
   type Frame = {
     node: Node;
     inBody: boolean;
     inSvg: boolean;
     label?: Label;
     primary?: TextGroup;
+    button?: Button;
     exit?: boolean;
   };
   const stack: Frame[] = roots.map((node) => ({
@@ -43,9 +62,9 @@ function inspect(html: string): PageFacts {
     label?: Label;
     preceding: string;
   }[] = [];
-  const text: string[] = [];
+  const text: TextPart[] = [];
   const primaryGroups: TextGroup[] = [];
-  const identityHints: string[] = [];
+  const identityHints: TextPart[] = [];
   const fields = new Set<string>();
   const opaque = new Set<string>();
   const ignored = new Set(["style", "noscript"]);
@@ -53,6 +72,7 @@ function inspect(html: string): PageFacts {
     "address",
     "article",
     "aside",
+    "button",
     "div",
     "footer",
     "form",
@@ -124,6 +144,15 @@ function inspect(html: string): PageFacts {
       attrs["http-equiv"]?.toLowerCase().trim() === "refresh"
     )
       opaque.add("Page uses a meta refresh that may change the destination.");
+    const button =
+      name === "button"
+        ? {
+            label: [attrs["aria-label"], attrs.title]
+              .filter(Boolean)
+              .join(" ")
+              .slice(0, 512),
+          }
+        : frame.button;
     const label =
       name === "label"
         ? { forId: attrs.for, text: [] as string[] }
@@ -138,6 +167,8 @@ function inspect(html: string): PageFacts {
     if (!inSvg && node.type === "text") {
       const data = node.data ?? "";
       text.push(data);
+      if (button && button.label.length < 512)
+        button.label = (button.label + " " + data).slice(0, 512);
       if (inBody) {
         visibleTextLength += data.trim().length;
         if (data.trim())
@@ -152,8 +183,17 @@ function inspect(html: string): PageFacts {
     if (!inSvg)
       for (const key of ["title", "alt", "placeholder", "aria-label"])
         if (attrs[key]) {
-          text.push(" " + attrs[key] + " ");
-          if (attrs[key].length <= 256) identityHints.push(attrs[key]);
+          const value = attrs[key];
+          const artwork = name === "img" && button;
+          text.push(
+            artwork
+              ? { text: " " + value + " ", button: artwork }
+              : " " + value + " ",
+          );
+          if (value.length <= 256)
+            identityHints.push(
+              artwork ? { text: value, button: artwork } : value,
+            );
         }
     const editable =
       attrs.contenteditable !== undefined &&
@@ -174,7 +214,7 @@ function inspect(html: string): PageFacts {
     }
     const children = node.children ?? [];
     for (let i = children.length - 1; i >= 0; i--)
-      stack.push({ node: children[i], inBody, inSvg, label, primary });
+      stack.push({ node: children[i], inBody, inSvg, label, primary, button });
   }
 
   // Cap label text inspected per associated control and cache extraction.
@@ -216,11 +256,17 @@ function inspect(html: string): PageFacts {
   if (visibleTextLength < 30 || (hasScripts && visibleTextLength < 120))
     opaque.add("Too little static page text for a reliable assessment.");
   return {
-    text: text.join("").replace(/\s+/g, " "),
+    text: text.map(partText).join("").replace(/\s+/g, " "),
+    identityText: text
+      .map((part) => (isAuthArtwork(part) ? " " : partText(part)))
+      .join("")
+      .replace(/\s+/g, " "),
     primaryText: primaryGroups.map((group) =>
       group.text.join("").replace(/\s+/g, " ").trim(),
     ),
-    identityHints,
+    identityHints: identityHints
+      .filter((part) => !isAuthArtwork(part))
+      .map(partText),
     fields: [...fields],
     opaque: [...opaque],
     visibleTextLength,
