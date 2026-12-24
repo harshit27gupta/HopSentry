@@ -231,7 +231,7 @@ export class LinkStore {
     await this.get(owner, id);
     // Recheck ownership in every aggregate, including concurrent delete.
     const day = await this.db.query(
-      "SELECT (clicks.created_at AT TIME ZONE 'UTC')::date AS day,count(*)::int AS count FROM clicks JOIN links ON links.id=clicks.link_id WHERE links.id=$1 AND links.owner_id=$2 GROUP BY day ORDER BY day",
+      "SELECT to_char(clicks.created_at AT TIME ZONE 'UTC','YYYY-MM-DD') AS day,count(*)::int AS count FROM clicks JOIN links ON links.id=clicks.link_id WHERE links.id=$1 AND links.owner_id=$2 GROUP BY day ORDER BY day",
       [id, owner],
     );
     const devices = await this.db.query(
