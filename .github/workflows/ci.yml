@@ -29,6 +29,38 @@ jobs:
           name: test-output
           path: test-output.txt
           retention-days: 14
+  analytics-timezone:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tz: UTC
+            label: utc
+          - tz: Asia/Kolkata
+            label: kolkata
+          - tz: America/Los_Angeles
+            label: los-angeles
+    env:
+      TZ: ${{ matrix.tz }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.22.0"
+          cache: npm
+      - run: npm ci
+      - name: Owner analytics in ${{ matrix.tz }}
+        run: |
+          set -o pipefail
+          node --import tsx --test --test-name-pattern="owner analytics groups actual clicks by UTC date, device and referrer" tests/integration.test.ts 2>&1 | tee analytics-timezone.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: analytics-timezone-${{ matrix.label }}
+          path: analytics-timezone.txt
+          retention-days: 14
   browser:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

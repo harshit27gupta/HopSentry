@@ -794,3 +794,52 @@ test("R2: distributed failure budget is independent of IP and preserves legitima
     .send({ email: u.email, password: "strong-password-123" })
     .expect(200);
 });
+
+test("dashboard config, session restore and AI code suggestion API", async () => {
+  const ctx = createApp(deps());
+  const guest = supertest.agent(ctx.app);
+  await guest.get("/api/config").expect(200, { demo: true, fakeAI: true });
+  await guest.get("/api/me").expect(401);
+  await guest.post("/api/suggest").set(headers())
+    .send({ destination: "https://example.com/" }).expect(401);
+  const owner = await signup(ctx.app);
+  await owner.agent.get("/api/me").expect(200, {
+    email: owner.email, csrf: owner.csrf,
+  });
+  await owner.agent.post("/api/suggest").set(headers())
+    .send({ destination: "https://example.com/" }).expect(403);
+  await owner.agent.post("/api/suggest").set(headers(owner.csrf))
+    .send({ destination: "file:///etc/passwd" }).expect(400);
+  await owner.agent.post("/api/suggest").set(headers(owner.csrf))
+    .send({ destination: "https://example.com/" }).expect(200, { code: "example-link" });
+  await owner.agent.get("/api/links").expect(200, []);
+  await owner.agent.post("/api/logout").set(headers(owner.csrf)).expect(204);
+  await owner.agent.get("/api/me").expect(401);
+});
+
+test("dashboard owner can list, edit, re-enable and delete a persisted link", async () => {
+  const ctx = createApp(deps());
+  const owner = await newLink(ctx, "dashboard-lifecycle");
+  const path = "/api/links/" + owner.link.id;
+  const list = async () => (await owner.agent.get("/api/links").expect(200)).body;
+  assert.equal((await list())[0].id, owner.link.id);
+  const update = (patch: object) => owner.agent.patch(path)
+    .set(headers(owner.csrf)).send(patch).expect(200);
+  await db.query("UPDATE links SET state='SAFE',revision=revision+1 WHERE id=$1", [owner.link.id]);
+  await owner.agent.get("/dashboard-lifecycle").expect(302).expect("Location", "https://example.com/");
+  assert.equal((await update({ enabled: false })).body.enabled, false);
+  await owner.agent.get("/dashboard-lifecycle").expect(404);
+  assert.equal((await update({ enabled: true })).body.enabled, true);
+  await owner.agent.get("/dashboard-lifecycle").expect(302).expect("Location", "https://example.com/");
+  const edited = await update({ destination: "https://paypal-account.example.invalid/" });
+  assert.equal(edited.body.state, "PENDING");
+  assert.equal(edited.body.version, 2);
+  assert.equal((await list())[0].destination, "https://paypal-account.example.invalid/");
+  await owner.agent.get("/dashboard-lifecycle").expect(302).expect("Location", "/p/dashboard-lifecycle");
+  await saveClick(db, { id: randomUUID(), linkId: owner.link.id, time: "2026-01-01T12:00:00Z", device: "desktop", referrer: "direct" });
+  await owner.agent.delete(path).set(headers(owner.csrf)).expect(204);
+  assert.deepEqual(await list(), []);
+  await owner.agent.get(path + "/analytics").expect(404);
+  await owner.agent.get("/dashboard-lifecycle").expect(404);
+  assert.equal((await db.query("SELECT count(*)::int AS n FROM clicks WHERE link_id=$1", [owner.link.id])).rows[0].n, 0);
+});
