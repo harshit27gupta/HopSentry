@@ -249,6 +249,58 @@ test("duplicate click events counted only once and pending stream message recove
     1,
   );
 });
+test("owner analytics groups actual clicks by UTC date, device and referrer", async () => {
+  const ctx = createApp(deps());
+  const owner = await newLink(ctx, "analytics-owner");
+  const other = await newLink(ctx, "analytics-other");
+  const path = "/api/links/" + owner.link.id + "/analytics";
+  const empty = await owner.agent.get(path).expect(200);
+  assert.deepEqual(empty.body, { days: [], devices: [], referrers: [] });
+  await db.query(
+    "UPDATE links SET created_at='2020-01-01T00:00:00Z' WHERE id=$1",
+    [owner.link.id],
+  );
+  for (const [time, device, referrer] of [
+    ["2026-01-01T23:59:00Z", "mobile", "example.com"],
+    ["2026-01-02T00:01:00Z", "mobile", "example.com"],
+    ["2026-01-02T12:00:00Z", "desktop", "direct"],
+  ] as const) {
+    await saveClick(db, {
+      id: randomUUID(),
+      linkId: owner.link.id,
+      time,
+      device,
+      referrer,
+    });
+  }
+  await saveClick(db, {
+    id: randomUUID(),
+    linkId: other.link.id,
+    time: "2026-01-02T12:00:00Z",
+    device: "tablet",
+    referrer: "other.example.com",
+  });
+  const result = await owner.agent.get(path).expect(200);
+  assert.deepEqual(
+    result.body.days.map((row: { day: string; count: number }) => ({
+      day: row.day.slice(0, 10),
+      count: row.count,
+    })),
+    [
+      { day: "2026-01-01", count: 1 },
+      { day: "2026-01-02", count: 2 },
+    ],
+  );
+  assert.deepEqual(result.body.devices, [
+    { label: "mobile", count: 2 },
+    { label: "desktop", count: 1 },
+  ]);
+  assert.deepEqual(result.body.referrers, [
+    { label: "example.com", count: 2 },
+    { label: "direct", count: 1 },
+  ]);
+  await other.agent.get(path).expect(404);
+});
 test("version-fenced scan cannot overwrite a destination edited mid-scan", async () => {
   const ctx = createApp(deps());
   const u = await newLink(ctx, "editrace");

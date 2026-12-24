@@ -96,6 +96,33 @@ try {
   const dashboardPage = await context.newPage();
   dashboardPage.on("pageerror", (error) => errors.push(error.message));
   await dashboardPage.goto("http://localhost:8080/dashboard");
+  // A real outbound Continue request should eventually appear in analytics.
+  const scamCard = dashboardPage
+    .locator("article")
+    .filter({ hasText: "browser-scam" });
+  const deadline = Date.now() + 30000;
+  let count = 0;
+  do {
+    const [response] = await Promise.all([
+      dashboardPage.waitForResponse((res) => res.url().endsWith("/analytics")),
+      scamCard.getByRole("button", { name: "Analytics", exact: true }).click(),
+    ]);
+    assert.equal(
+      response.status(),
+      200,
+      "owner analytics must load successfully",
+    );
+    const data = await response.json();
+    count = data.days.reduce((sum, day) => sum + day.count, 0);
+    if (count) break;
+    await dashboardPage.waitForTimeout(500);
+  } while (Date.now() < deadline);
+  assert.equal(count, 1, "exactly one outbound navigation must be counted");
+  const clicksPanel = scamCard
+    .locator("section .card")
+    .filter({ hasText: "Outbound clicks" });
+  await clicksPanel.getByText("1", { exact: true }).first().waitFor();
+  console.log("PASS: browser analytics shows one recorded outbound click");
   await dashboardPage
     .locator("article")
     .filter({ hasText: "browser-safe" })
