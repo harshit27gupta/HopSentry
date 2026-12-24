@@ -12,7 +12,7 @@ import { HttpError, LinkStore, validCode, type Link } from "./store.js";
 import { parseDestination, UnsafeUrl } from "./fetcher.js";
 import { recordClick } from "./queue.js";
 import { bounded } from "./config.js";
-import { type AI } from "./scanner.js";
+import { GeminiRequestError, type AI } from "./scanner.js";
 import { continuationToken, validContinuation } from "./continuation.js";
 
 const credentials = z
@@ -51,6 +51,47 @@ function publicView(link: Link) {
     scanned_at: link.scanned_at,
   };
 }
+// Reserve time for the fallback; a second provider attempt shares this deadline.
+async function suggestCode(
+  ai: AI,
+  host: string,
+): Promise<{ code: string; source?: "fallback" }> {
+  const deadline = performance.now() + 9500;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remaining = Math.floor(deadline - performance.now());
+    if (remaining <= 0) break;
+    const timeout = Math.min(4500, remaining);
+    const signal = AbortSignal.timeout(timeout);
+    try {
+      const code = await bounded(
+        Promise.resolve().then(() => ai.suggest(host, signal)),
+        timeout,
+      );
+      if (validCode(code)) return { code };
+      console.warn("AI suggestion failed", { type: "invalid-code" });
+    } catch (err) {
+      let type = "provider-error";
+      if (signal.aborted) type = "timeout";
+      else if (err instanceof GeminiRequestError) type = err.kind;
+      else if (err instanceof z.ZodError) type = "invalid-code";
+      else if (err instanceof SyntaxError) type = "invalid-json";
+      console.warn("AI suggestion failed", {
+        type,
+        ...(err instanceof GeminiRequestError && err.status !== undefined
+          ? { status: err.status }
+          : {}),
+      });
+    }
+  }
+  const stem =
+    host
+      .split(".")[0]
+      .replace(/[^a-z0-9]/gi, "")
+      .toLowerCase()
+      .slice(0, 20) || "link";
+  return { code: stem + "-link", source: "fallback" };
+}
+
 export function createApp(deps: {
   db: Pool;
   redis: Redis;
@@ -94,6 +135,10 @@ export function createApp(deps: {
   });
   const auth = new Auth(db, redis, deps.origin, deps.rateKey, deps.secure);
   const store = new LinkStore(db, redis, deps.generateCode);
+  app.param("code", (_req, _res, next, code: string) => {
+    if (code.includes("\0")) return next(new HttpError(404, "Link not found"));
+    next();
+  });
   app.get("/api/config", (_req, res) =>
     res.json({ demo: deps.demo, fakeAI: deps.fakeAI }),
   );
@@ -170,13 +215,8 @@ export function createApp(deps: {
         .object({ destination: z.string() })
         .strict()
         .parse(req.body);
-      const code = await ai.suggest(parseDestination(destination).hostname);
-      if (!validCode(code))
-        throw new HttpError(
-          422,
-          "AI suggested an invalid code; choose your own",
-        );
-      res.json({ code });
+      const hostname = parseDestination(destination).hostname;
+      res.json(await suggestCode(ai, hostname));
     },
   );
   app.patch(
@@ -345,10 +385,20 @@ export function createApp(deps: {
     ) => {
       if (err instanceof HttpError)
         return res.status(err.status).json({ error: err.message });
+      // Only recognized body-parser errors are mapped; never emit their raw messages.
+      const type =
+        typeof err === "object" && err !== null && "type" in err
+          ? err.type
+          : undefined;
+      if (type === "entity.too.large")
+        return res.status(413).json({ error: "Request body too large" });
+      if (type === "charset.unsupported" || type === "encoding.unsupported")
+        return res.status(415).json({ error: "Unsupported request encoding" });
       if (
         err instanceof UnsafeUrl ||
         err instanceof z.ZodError ||
-        err instanceof SyntaxError
+        err instanceof SyntaxError ||
+        err instanceof URIError
       )
         return res
           .status(400)

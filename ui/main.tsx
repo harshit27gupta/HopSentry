@@ -448,7 +448,35 @@ function Dashboard({
     [editing, setEditing] = useState<Link | null>(null),
     [analytics, setAnalytics] = useState<Analytics | null>(null),
     [selected, setSelected] = useState<string>("");
+  const [suggestionNotice, setSuggestionNotice] = useState("");
   const [copied, setCopied] = useState<string>("");
+  const copyResetTimer = useRef<number | null>(null);
+  const copyGeneration = useRef(0);
+  useEffect(() => {
+    return () => {
+      // Ignore clipboard promises that settle after the dashboard unmounts.
+      copyGeneration.current += 1;
+      if (copyResetTimer.current !== null)
+        window.clearTimeout(copyResetTimer.current);
+    };
+  }, []);
+  async function copyShortLink(link: Link) {
+    const generation = ++copyGeneration.current;
+    try {
+      await navigator.clipboard.writeText(location.origin + "/" + link.code);
+      if (generation !== copyGeneration.current) return;
+      if (copyResetTimer.current !== null)
+        window.clearTimeout(copyResetTimer.current);
+      setCopied(link.id);
+      copyResetTimer.current = window.setTimeout(() => {
+        setCopied("");
+        copyResetTimer.current = null;
+      }, 2000);
+    } catch {
+      if (generation === copyGeneration.current)
+        setError("Copy unavailable; select the short URL instead.");
+    }
+  }
   const refresh = () =>
     api<Link[]>("/links")
       .then(setLinks)
@@ -481,6 +509,7 @@ function Dashboard({
       );
       setDestination("");
       setCode("");
+      setSuggestionNotice("");
     });
   }
   return (
@@ -522,7 +551,10 @@ function Dashboard({
               type="url"
               placeholder="https://example.com/"
               value={destination}
-              onChange={(e) => setDestination(e.target.value)}
+              onChange={(e) => {
+                setDestination(e.target.value);
+                setSuggestionNotice("");
+              }}
               required
             />
           </div>
@@ -532,7 +564,10 @@ function Dashboard({
               id="code"
               placeholder="my-link"
               value={code}
-              onChange={(e) => setCode(e.target.value)}
+              onChange={(e) => {
+                setCode(e.target.value);
+                setSuggestionNotice("");
+              }}
             />
           </div>
           <button disabled={busy} className="primary">
@@ -545,36 +580,48 @@ function Dashboard({
           disabled={busy || !destination}
           onClick={() =>
             void action(async () => {
-              setCode(
-                (
-                  await api<{ code: string }>(
-                    "/suggest",
-                    "POST",
-                    { destination },
-                    session.csrf,
-                  )
-                ).code,
+              setSuggestionNotice("");
+              const suggestion = await api<{ code: string; source?: "fallback" }>(
+                "/suggest",
+                "POST",
+                { destination },
+                session.csrf,
+              );
+              setCode(suggestion.code);
+              setSuggestionNotice(
+                suggestion.source === "fallback"
+                  ? "AI unavailable. Suggested from hostname instead."
+                  : "",
               );
             })
           }
         >
           Suggest code with AI
         </button>
+        {suggestionNotice && (
+          <p role="status" className="text-sm text-amber-300 mt-2">
+            {suggestionNotice}
+          </p>
+        )}
         {config?.demo && (
           <div className="flex flex-wrap gap-2 mt-3">
             <button
               type="button"
               className="secondary text-sm"
-              onClick={() => setDestination("https://example.com/")}
+              onClick={() => {
+                setDestination("https://example.com/");
+                setSuggestionNotice("");
+              }}
             >
               Safe demo URL
             </button>
             <button
               type="button"
               className="secondary text-sm"
-              onClick={() =>
-                setDestination("https://paypal-account.example.invalid/")
-              }
+              onClick={() => {
+                setDestination("https://paypal-account.example.invalid/");
+                setSuggestionNotice("");
+              }}
             >
               Fake scam demo URL
             </button>
@@ -622,16 +669,7 @@ function Dashboard({
               </a>
               <button
                 className="secondary"
-                onClick={() => {
-                  void navigator.clipboard
-                    .writeText(location.origin + "/" + l.code)
-                    .then(() => setCopied(l.id))
-                    .catch(() =>
-                      setError(
-                        "Copy unavailable; select the short URL instead.",
-                      ),
-                    );
-                }}
+                onClick={() => void copyShortLink(l)}
               >
                 {copied === l.id ? "Copied!" : "Copy short link"}
               </button>

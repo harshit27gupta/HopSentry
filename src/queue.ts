@@ -3,6 +3,7 @@ import type { Redis } from "ioredis";
 import type { Pool } from "pg";
 import { transaction } from "./config.js";
 import type { Scanner, ScanResult } from "./scanner.js";
+import { finalScanFailureReason } from "./fetcher.js";
 
 export const streams = { scans: "hopsentry:scans", clicks: "hopsentry:clicks" };
 const group = "hopsentry-workers";
@@ -187,11 +188,14 @@ export class QueueWorker {
     });
     if (!claim) return;
     let result: ScanResult | undefined;
+    let failureReason = finalScanFailureReason(undefined);
     if (claim.attempts <= this.maxAttempts) {
       try {
         result = await this.scanner.scan(claim.destination);
-      } catch {
-        /* retry, no sensitive errors logged */
+      } catch (error) {
+        // Keep retry semantics. Only a fixed, categorized reason can reach
+        // the final stored result; raw exceptions are never logged or saved.
+        failureReason = finalScanFailureReason(error);
       }
     }
     if (!result && claim.attempts >= this.maxAttempts) {
@@ -201,7 +205,7 @@ export class QueueWorker {
         reasons: [
           {
             source: "rule",
-            detail: "Verification could not finish after retries.",
+            detail: failureReason,
           },
         ],
         summary: "Not verified. Scan failed or timed out.",
