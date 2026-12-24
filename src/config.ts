@@ -188,16 +188,37 @@ export async function transaction<T>(
   fn: (db: PoolClient) => Promise<T>,
 ): Promise<T> {
   const db = await pool.connect();
+  // The pool installs its own error listener only on idle clients. Keep an
+  // error listener throughout checkout so disconnects between queries cannot
+  // crash the process. A broken client must never return to the idle pool.
+  let broken: Error | undefined;
+  const onDisconnect = (error: Error) => {
+    broken ??= error;
+  };
+  db.on("error", onDisconnect);
   try {
     await db.query("BEGIN");
     const result = await fn(db);
+    if (broken) throw broken;
     await db.query("COMMIT");
+    if (broken) throw broken;
     return result;
   } catch (err) {
-    await db.query("ROLLBACK");
+    try {
+      await db.query("ROLLBACK");
+    } catch (rollbackError) {
+      // Log neither the operation nor rollback error here: they could include
+      // database details. Keep the original failure for the caller and discard
+      // the connection because its transactional state is no longer reliable.
+      broken ??=
+        rollbackError instanceof Error
+          ? rollbackError
+          : new Error("Transaction rollback failed");
+    }
     throw err;
   } finally {
-    db.release();
+    db.removeListener("error", onDisconnect);
+    db.release(broken);
   }
 }
 export function bounded<T>(promise: Promise<T>, ms: number): Promise<T> {
