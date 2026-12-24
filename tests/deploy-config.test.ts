@@ -9,6 +9,7 @@ type Settings = {
   origin: string;
   signupEnabled: boolean;
   connectionTimeoutMillis: number;
+  trustedProxyCidrs: string[];
 };
 type RetryOptions = {
   deadlineMs?: number;
@@ -38,6 +39,7 @@ test("local demo remains compatible with the production Docker image", () => {
       origin: "http://localhost:8080",
       signupEnabled: true,
       connectionTimeoutMillis: 10000,
+      trustedProxyCidrs: [],
     },
   );
 });
@@ -194,4 +196,35 @@ test("startup migration stops at its budget and rejects without exposing credent
   );
   assert.equal(attempts, 2);
   assert.deepEqual(delays, [10, 15]);
+});
+
+test("trusted proxy configuration accepts only explicit IPs and non-wildcard CIDRs", () => {
+  assert.deepEqual(
+    parseRuntimeConfig({ TRUST_PROXY_CIDRS: "" }).trustedProxyCidrs,
+    [],
+  );
+  assert.deepEqual(
+    parseRuntimeConfig({
+      TRUST_PROXY_CIDRS: "192.0.2.10, 203.0.113.0/24, ::1, 2001:db8::/32",
+    }).trustedProxyCidrs,
+    ["192.0.2.10", "203.0.113.0/24", "::1", "2001:db8::/32"],
+  );
+  for (const bad of [
+    "true",
+    "loopback",
+    "uniquelocal",
+    "*",
+    "0.0.0.0/0",
+    "::/0",
+    "192.0.2.1/33",
+    "2001:db8::/129",
+    "192.0.2.999",
+    "127.0.0.1,,::1",
+    "example.com",
+  ]) {
+    assert.throws(
+      () => parseRuntimeConfig({ TRUST_PROXY_CIDRS: bad }),
+      /TRUST_PROXY_CIDRS/,
+    );
+  }
 });
