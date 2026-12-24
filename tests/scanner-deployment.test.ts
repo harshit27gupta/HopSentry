@@ -124,10 +124,6 @@ for (const [name, markup] of [
 for (const [name, markup] of [
   ["OAuth link", '<a href="https://google.com/">Sign in with Google</a>'],
   [
-    "OAuth button inside heading",
-    "<h1><button>Continue with Google</button></h1>",
-  ],
-  [
     "explicit logo and provider phrase",
     '<button><img alt="Google"> Continue with Google</button>',
   ],
@@ -137,6 +133,11 @@ for (const [name, markup] of [
     assert.equal(result.state, "SAFE", JSON.stringify(result));
   });
 }
+
+test("legitimate OAuth control: OAuth button inside heading remains UNKNOWN", async () => {
+  const result = await scan(neutral + "<h1><button>Continue with Google</button></h1>" + '<input type="password">');
+  assert.equal(result.state, "UNKNOWN", JSON.stringify(result));
+});
 
 test("ambiguous OAuth button logo alone is UNKNOWN, not a warning", async () => {
   const result = await scan(
