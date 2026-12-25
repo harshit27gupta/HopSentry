@@ -5,6 +5,60 @@ import { isIP } from "node:net";
 import ipaddr from "ipaddr.js";
 
 export class UnsafeUrl extends Error {}
+
+// Fixed, user-facing categories. Never persist the underlying HTTP/DNS/TLS
+// exception or anything supplied by the remote page.
+const fetchFailureReasons = {
+  timeout: "The destination timed out.",
+  tooLarge: "The page exceeds the size limit (byte limit).",
+  certificate: "The destination has a TLS certificate problem.",
+  notFound: "Destination site not found, or the requested page does not exist.",
+  refused: "The destination refused access.",
+} as const;
+type FetchFailureCategory = keyof typeof fetchFailureReasons;
+
+export class PageFetchError extends Error {
+  constructor(readonly category: FetchFailureCategory) {
+    super(fetchFailureReasons[category]);
+  }
+}
+
+export function finalScanFailureReason(error: unknown): string {
+  const generic = "Verification could not finish after retries.";
+  return error instanceof PageFetchError &&
+    Object.hasOwn(fetchFailureReasons, error.category)
+    ? generic + " " + fetchFailureReasons[error.category]
+    : generic;
+}
+
+// These are structured system error codes, not free-text error messages.
+// Unknown errors intentionally remain generic.
+const certificateErrors = new Set([
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_REVOKED",
+  "CERT_SIGNATURE_FAILURE",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "UNABLE_TO_GET_ISSUER_CERT",
+  "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+]);
+
+function categorizedFetchError(error: unknown): unknown {
+  if (error instanceof UnsafeUrl || error instanceof PageFetchError)
+    return error;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (typeof code !== "string") return error;
+  if (code === "ETIMEDOUT" || code === "ESOCKETTIMEDOUT")
+    return new PageFetchError("timeout");
+  if (certificateErrors.has(code)) return new PageFetchError("certificate");
+  if (code === "ENOTFOUND" || code === "EAI_NONAME")
+    return new PageFetchError("notFound");
+  if (code === "ECONNREFUSED") return new PageFetchError("refused");
+  return error;
+}
 export type Address = { address: string; family: number };
 export type Resolve = (host: string) => Promise<Address[]>;
 export type Response = {
@@ -76,8 +130,16 @@ export function parseDestination(raw: string): URL {
     host === "metadata.google.internal"
   )
     throw new UnsafeUrl("Local destination is prohibited");
-  if (isIP(host) && !publicIP(host))
-    throw new UnsafeUrl("Non-public IP address");
+  if (isIP(host)) {
+    if (!publicIP(host)) throw new UnsafeUrl("Non-public IP address");
+  } else if (
+    host.length > 253 ||
+    host.split(".").some((label) => label.length > 63)
+  ) {
+    // WHATWG URL has already canonicalized the host to ASCII (including
+    // IDN/punycode). A trailing root dot does not count toward the DNS name.
+    throw new UnsafeUrl("Destination hostname exceeds the DNS length limit");
+  }
   return url;
 }
 
@@ -128,7 +190,11 @@ export const pinnedRequest: Transport = (url, address, signal, maxBytes) =>
         response.on("data", (chunk: Buffer) => {
           size += chunk.length;
           if (size > maxBytes) {
-            request.destroy(new Error("Response exceeds byte limit"));
+            // Reject before destroying the socket: its aborted event can
+            // otherwise win the race and hide the actual failure category.
+            const error = new PageFetchError("tooLarge");
+            reject(error);
+            request.destroy(error);
             return;
           }
           chunks.push(chunk);
@@ -168,10 +234,10 @@ export class SafeFetcher implements PageFetcher {
   async get(raw: string): Promise<{ finalUrl: string; response: Response }> {
     const signal = AbortSignal.timeout(5000);
     return await new Promise((resolve, reject) => {
-      const abort = () => reject(new Error("Fetch exceeded five seconds"));
+      const abort = () => reject(new PageFetchError("timeout"));
       signal.addEventListener("abort", abort, { once: true });
       this.follow(raw, signal)
-        .then(resolve, reject)
+        .then(resolve, (error) => reject(categorizedFetchError(error)))
         .finally(() => signal.removeEventListener("abort", abort));
     });
   }
@@ -184,7 +250,7 @@ export class SafeFetcher implements PageFetcher {
         ? [{ address: host, family: isIP(host) }]
         : await this.resolve(host);
       signal.throwIfAborted();
-      if (!addresses.length) throw new Error("DNS returned no addresses");
+      if (!addresses.length) throw new PageFetchError("notFound");
       if (
         addresses.some(
           (a) => !publicIP(a.address) || isIP(a.address) !== a.family,
@@ -203,6 +269,10 @@ export class SafeFetcher implements PageFetcher {
         url = parseDestination(new URL(response.location, url).href);
         continue;
       }
+      if (response.status === 404 || response.status === 410)
+        throw new PageFetchError("notFound");
+      if (response.status === 401 || response.status === 403)
+        throw new PageFetchError("refused");
       if (response.status < 200 || response.status >= 300)
         throw new Error("Destination returned non-success status");
       return { finalUrl: url.href, response };

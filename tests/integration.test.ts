@@ -843,3 +843,113 @@ test("dashboard owner can list, edit, re-enable and delete a persisted link", as
   await owner.agent.get("/dashboard-lifecycle").expect(404);
   assert.equal((await db.query("SELECT count(*)::int AS n FROM clicks WHERE link_id=$1", [owner.link.id])).rows[0].n, 0);
 });
+
+const suggestionReply = (code: string, finishReason = "STOP") =>
+  new Response(JSON.stringify({
+    candidates: [{ finishReason, content: { parts: [{ text: JSON.stringify({ code }) }] } }],
+  }), { status: 200 });
+
+test("live suggestion retries a provider HTTP error, incomplete reply or invalid code once", async (t) => {
+  const { GeminiAI } = await import("../src/scanner.js");
+  for (const [name, initial] of [
+    ["provider HTTP 503", () => new Response("private provider text", { status: 503 })],
+    ["incomplete candidate", () => suggestionReply("example", "MAX_TOKENS")],
+    ["invalid JSON", () => new Response(JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "not JSON" }] } }] }))],
+    ["invalid code", () => suggestionReply("bad code!")],
+    ["reserved code", () => suggestionReply("dashboard")],
+  ] as const) {
+    await t.test(name, async () => {
+      let calls = 0;
+      const warnings: unknown[][] = [];
+      const spy = t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
+      try {
+        const ai = new GeminiAI("test-secret-key", "test-model", async () =>
+          ++calls === 1 ? initial() : suggestionReply("example-review"));
+        const ctx = createApp({ ...deps(), ai });
+        const owner = await signup(ctx.app);
+        await owner.agent.post("/api/suggest").set(headers(owner.csrf))
+          .send({ destination: "https://example.com/" })
+          .expect(200, { code: "example-review" });
+        assert.equal(calls, 2);
+        assert.ok(warnings.length > 0);
+        const logged = JSON.stringify(warnings);
+        assert.doesNotMatch(logged, /test-secret-key|private provider text|not JSON|bad code!/);
+        if (name === "provider HTTP 503") assert.match(logged, /503/);
+      } finally { spy.mock.restore(); }
+    });
+  }
+});
+
+test("live suggestion provides a labeled valid hostname fallback after two provider failures", async () => {
+  const { GeminiAI } = await import("../src/scanner.js");
+  let calls = 0;
+  const ai = new GeminiAI("test-secret-key", "test-model", async () => {
+    calls++;
+    return new Response("sensitive fake response", { status: 429 });
+  });
+  const ctx = createApp({ ...deps(), ai });
+  const owner = await signup(ctx.app);
+  const result = await owner.agent.post("/api/suggest").set(headers(owner.csrf))
+    .send({ destination: "https://example.com/" }).expect(200);
+  assert.deepEqual(result.body, { code: "example-link", source: "fallback" });
+  assert.equal(calls, 2);
+  // Truly invalid input remains a 400 and never reaches Gemini.
+  await owner.agent.post("/api/suggest").set(headers(owner.csrf))
+    .send({ destination: "file:///etc/passwd" }).expect(400);
+  assert.equal(calls, 2);
+  await owner.agent.post("/api/links").set(headers(owner.csrf))
+    .send({ destination: "https://example.com/", code: result.body.code }).expect(201);
+});
+
+test("live suggestion bounds both timed-out attempts and returns fallback within the total budget", async () => {
+  const { GeminiAI } = await import("../src/scanner.js");
+  let calls = 0, aborted = 0;
+  const ai = new GeminiAI("test-secret-key", "test-model", async (_url, options) => {
+    calls++;
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = options?.signal;
+      assert.ok(signal);
+      signal.addEventListener("abort", () => { aborted++; reject(signal.reason); }, { once: true });
+    });
+  });
+  const ctx = createApp({ ...deps(), ai });
+  const owner = await signup(ctx.app);
+  const started = performance.now();
+  const result = await owner.agent.post("/api/suggest").set(headers(owner.csrf))
+    .send({ destination: "https://example.com/" }).expect(200);
+  const elapsed = performance.now() - started;
+  assert.deepEqual(result.body, { code: "example-link", source: "fallback" });
+  assert.equal(calls, 2);
+  assert.equal(aborted, 2);
+  assert.ok(elapsed < 10000, "suggestion exceeded 10-second total deadline: " + elapsed);
+});
+
+test("malformed percent encoding returns 400 without exposing raw errors", async () => {
+  const ctx = createApp(deps());
+  await supertest(ctx.app).get("/%").expect(400, { error: "Invalid request or destination" });
+});
+
+test("oversized body returns 413 and unsupported charset/encoding return 415", async (t) => {
+  const ctx = createApp(deps());
+  const request = () => supertest(ctx.app).post("/api/signup").set(headers());
+  await t.test("body above 16 KB", async () => {
+    await request().send({ email: "a@example.com", password: "x".repeat(40000) }).expect(413);
+  });
+  await t.test("unsupported charset", async () => {
+    await request().set("Content-Type", "application/json; charset=iso-8859-1")
+      .send('{"email":"a@example.com","password":"long-password"}').expect(415);
+  });
+  await t.test("unsupported encoding", async () => {
+    await request().set("Content-Type", "application/json").set("Content-Encoding", "not-an-encoding")
+      .send('{"email":"a@example.com","password":"long-password"}').expect(415);
+  });
+});
+
+test("NUL byte in a public code returns 404, never a database error", async (t) => {
+  const ctx = createApp(deps());
+  for (const path of ["/bad%00code", "/api/preview/bad%00code", "/go/bad%00code"]) {
+    await t.test(path, async () => {
+      await supertest(ctx.app).get(path).expect(404);
+    });
+  }
+});
